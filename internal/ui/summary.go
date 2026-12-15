@@ -69,9 +69,9 @@ func (s *summaryScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 					return s, func() tea.Msg { return replaceMsg{ns} }
 				}
 			}
-		case "right", "l", "tab":
+		case "right", "l", "tab", "j", "down":
 			s.cursor = min(s.cursor+1, len(s.outcomes)-1)
-		case "left", "h", "shift+tab":
+		case "left", "h", "shift+tab", "k", "up":
 			s.cursor = max(s.cursor-1, 0)
 		case "o":
 			if s.cursor < len(s.outcomes) {
@@ -83,6 +83,9 @@ func (s *summaryScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 }
 
 func (s *summaryScreen) View() string {
+	if plain {
+		return s.plainView()
+	}
 	w := min(110, s.w-6)
 	var correct, wrong []*outcome
 	queued := 0

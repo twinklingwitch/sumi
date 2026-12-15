@@ -19,6 +19,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/term"
+	"github.com/muesli/termenv"
 
 	"github.com/twinklingwitch/sumi/internal/api"
 	"github.com/twinklingwitch/sumi/internal/config"
@@ -49,6 +50,8 @@ Commands:
 
 Flags:
   --demo       Explore Sumi with a built-in sample account (no token needed)
+  --simple     Plain, Unix-style interface (mutt/newsboat-like keys and layout)
+  --no-color   Disable colours (NO_COLOR is honoured too)
   --theme      Override colour theme: auto, dark or light
   -h, --help   Show help for a command
 
@@ -203,6 +206,8 @@ func runTUI(args []string) error {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	isDemo := fs.Bool("demo", false, "use a built-in sample account")
 	theme := fs.String("theme", "", "colour theme: auto, dark or light")
+	simple := fs.Bool("simple", false, "plain, Unix-style interface (also: \"simple\": true in config.json)")
+	noColor := fs.Bool("no-color", false, "disable colours (also honours NO_COLOR)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -222,6 +227,14 @@ func runTUI(args []string) error {
 		re.settings.Validate()
 	}
 	ui.ApplyTheme(re.settings.Theme)
+	simpleSet := false
+	fs.Visit(func(f *flag.Flag) { simpleSet = simpleSet || f.Name == "simple" })
+	if (simpleSet && *simple) || (!simpleSet && re.settings.Simple) {
+		ui.SetPlain()
+	}
+	if *noColor || os.Getenv("NO_COLOR") != "" {
+		lipgloss.SetColorProfile(termenv.Ascii)
+	}
 	re.logger.Printf("sumi %s starting (demo=%v)", version, *isDemo)
 
 	env := &ui.Env{

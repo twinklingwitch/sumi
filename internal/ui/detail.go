@@ -285,6 +285,9 @@ func (d *detailScreen) updateEdit(msg tea.KeyMsg) (Screen, tea.Cmd) {
 }
 
 func (d *detailScreen) View() string {
+	if plain {
+		return d.plainView()
+	}
 	s := d.sub()
 	if s == nil {
 		return lipgloss.Place(d.w, d.h, lipgloss.Center, lipgloss.Center, sMuted.Render("This item isn't in the local cache. Try syncing."))

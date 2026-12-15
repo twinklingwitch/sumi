@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Simple mode (`--simple`, or `"simple": true`): a plain, Unix-style interface with
+  mutt/newsboat-like layout and keys, the terminal's ANSI colours, man-page style item pages,
+  `[y/n]` prompts on the message line, and a vim-style `:` command line with abbreviations,
+  tab completion, history and `:set`.
+- `--no-color`, and the `NO_COLOR` environment variable, disable colour.
+- Review and recent-mistake lists keep a stable order instead of reshuffling on every redraw.
+
 ## 1.0.0
 
 First release.

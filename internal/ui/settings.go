@@ -106,6 +106,7 @@ var settingsList = []setting{
 			ApplyTheme(s.Theme)
 		}},
 	boolSetting("Display", "Render radical images", "Draw image-only radicals with block characters.", func(s *config.Settings) *bool { return &s.RenderRadicalArt }),
+	boolSetting("Display", "Simple interface", "A plain, Unix-style interface (like mutt or newsboat). Takes effect the next time Sumi starts; --simple and --simple=false override it.", func(s *config.Settings) *bool { return &s.Simple }),
 	boolSetting("Display", "Confirm before leaving sessions", "Ask before ending a review or lesson session early.", func(s *config.Settings) *bool { return &s.ConfirmQuit }),
 	boolSetting("Sync", "Sync on startup", "Fetch changes from WaniKani when Sumi starts.", func(s *config.Settings) *bool { return &s.SyncOnStartup }),
 	{section: "Sync", label: "Background sync", desc: "Refresh data periodically while Sumi is open.",
@@ -182,6 +183,10 @@ func (s *settingsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 		s.cursor = max(0, s.cursor-1)
 	case "down", "j":
 		s.cursor = min(len(settingsList)-1, s.cursor+1)
+	case "g":
+		s.cursor = 0
+	case "G":
+		s.cursor = len(settingsList) - 1
 	case "right", "+", "=":
 		dir = 1
 	case "left", "-":
@@ -202,6 +207,9 @@ func (s *settingsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 }
 
 func (s *settingsScreen) View() string {
+	if plain {
+		return s.plainView()
+	}
 	w := s.w - 4
 	listW := min(64, w*3/5)
 	var rows []string

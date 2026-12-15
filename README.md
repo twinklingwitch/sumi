@@ -67,6 +67,37 @@ made offline are queued and delivered on the next sync.
 | **Level browser** | **Command palette** |
 | ![Levels](docs/screenshots/levels.png) | ![Palette](docs/screenshots/palette.png) |
 
+## Simple mode
+
+Prefer mutt, newsboat and vim to web-style dashboards? Run `sumi --simple`, or set
+`"simple": true` in `config.json` (or toggle it under Settings) to make it the default.
+
+| Dashboard | Review |
+|---|---|
+| ![Simple dashboard](docs/screenshots/simple-dashboard.png) | ![Simple review](docs/screenshots/simple-review.png) |
+| **Item page** | **Search** |
+| ![Simple item page](docs/screenshots/simple-item.png) | ![Simple search](docs/screenshots/simple-search.png) |
+
+It is the same program with a different face:
+
+- A reverse-video title bar, a key-hint bar and a message line; no sidebar, cards or boxes.
+- Your terminal's own 16 colours. `--no-color` or `NO_COLOR` turns colour off entirely.
+- Plain-text reports, lists with a reverse-video cursor, and man-page style item pages.
+- `j`/`k`, `g`/`G`, `ctrl+d`/`ctrl+u` to move. `q` goes back and quits from the dashboard; `Q` quits anywhere.
+- `r` reviews, `l` lessons, `p` practice, `/` search, `v` levels, `s` stats, `,` settings, `?` help.
+- Prompts such as `End reviews? [y/n]` appear on the message line.
+- A vim-style command line. Commands can be abbreviated, tab completes them, and up/down walks the history:
+
+```text
+:reviews  :lessons  :practice [mistakes|recent|leeches]
+:search lv:3 type:kanji water    :item mizu    :level 5
+:sync  :sync full                :stats  :settings  :help
+:set                 open the settings list
+:set back_to_back    toggle a boolean     :set noautoplay_audio
+:set active_queue_size=5                  :set lesson_batch_size?
+:q
+```
+
 ## Installation
 
 Requires Go 1.24 or newer.
@@ -133,6 +164,8 @@ list.
 ```text
 sumi                     Open the interactive app
 sumi --demo              Explore with a built-in sample account
+sumi --simple            Plain, Unix-style interface (see Simple mode)
+sumi --no-color          Disable colours (NO_COLOR is honoured too)
 sumi login [--token T]   Store a token (reads from the terminal or stdin)
 sumi logout              Remove the token and local cache
 sumi sync [--full]       Download changes and deliver queued answers
@@ -187,6 +220,7 @@ Settings are edited in the app (`,`) and stored as JSON:
 | `auto_sync_minutes` | `15` | Background sync interval (0 disables it) |
 | `theme` | `auto` | `dark` or `light` to override detection |
 | `confirm_quit_in_session` | `true` | Confirm before leaving a session early |
+| `simple` | `false` | Start in simple mode (`--simple` / `--simple=false` override it) |
 
 </details>
 

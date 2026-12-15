@@ -150,6 +150,9 @@ func (l *lessonScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			return l, toast(msg.err.Error(), toastWarn)
 		}
 	case tea.KeyMsg:
+		if plain && msg.String() == "q" {
+			return l, l.confirmLeave()
+		}
 		if l.ready {
 			switch {
 			case msg.String() == "enter":
@@ -317,6 +320,9 @@ func contextSection(sub *store.Subject, w int) string {
 }
 
 func (l *lessonScreen) View() string {
+	if plain && l.quiz == nil {
+		return l.plainView()
+	}
 	if l.quiz != nil {
 		return l.quiz.View()
 	}

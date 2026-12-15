@@ -167,6 +167,9 @@ func abs(x int) int {
 }
 
 func (l *levelsScreen) View() string {
+	if plain {
+		return l.plainView()
+	}
 	w := l.w - 4
 	ls := computeLevelStatus(l.env.Store, l.level)
 	user := l.env.Store.User()

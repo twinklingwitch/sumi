@@ -46,6 +46,7 @@ type Settings struct {
 	AutoSyncMinutes  int    `json:"auto_sync_minutes"`
 	Theme            string `json:"theme"`
 	ConfirmQuit      bool   `json:"confirm_quit_in_session"`
+	Simple           bool   `json:"simple"`
 }
 
 // Defaults returns the factory settings.

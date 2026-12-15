@@ -139,6 +139,13 @@ func glyph(s *store.Subject) string {
 
 // chip renders a subject as a compact colored tile.
 func chip(s *store.Subject, selected bool) string {
+	if plain {
+		st := lipgloss.NewStyle().Foreground(typeColor(s.Object)).Bold(true)
+		if selected {
+			st = st.Reverse(true)
+		}
+		return st.Render(glyph(s))
+	}
 	st := lipgloss.NewStyle().Background(typeColor(s.Object)).Foreground(cOnColor).Padding(0, 1)
 	if selected {
 		st = st.Underline(true).Bold(true).Background(cAccentBg)

@@ -32,6 +32,10 @@ func (s *statsScreen) Keys() []key.Binding {
 
 func (s *statsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 	if k, ok := msg.(tea.KeyMsg); ok {
+		if plain {
+			s.scroll = pagerKey(k.String(), s.scroll, 1000, s.h)
+			return s, nil
+		}
 		switch k.String() {
 		case "down", "j":
 			s.scroll++
@@ -49,6 +53,9 @@ func (s *statsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 }
 
 func (s *statsScreen) View() string {
+	if plain {
+		return s.plainView()
+	}
 	st := s.env.Store
 	u := st.User()
 	if u == nil {

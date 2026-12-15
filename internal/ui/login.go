@@ -138,6 +138,9 @@ func (l *loginScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 }
 
 func (l *loginScreen) View() string {
+	if plain {
+		return l.plainView()
+	}
 	w := min(72, l.w-4)
 	step := func(n, text string) string {
 		return sAccent.Render(n) + "  " + text
@@ -254,6 +257,9 @@ func (s *setupScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 }
 
 func (s *setupScreen) View() string {
+	if plain {
+		return s.plainView()
+	}
 	w := min(60, s.w-4)
 	var rows []string
 	for _, st := range setupStages {

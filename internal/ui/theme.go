@@ -176,6 +176,9 @@ func roman(n int) string {
 
 // badge renders a compact colored label.
 func badge(text string, bg lipgloss.TerminalColor) string {
+	if plain {
+		return sBold.Render("[" + text + "]")
+	}
 	return lipgloss.NewStyle().Background(bg).Foreground(cOnColor).Bold(true).Padding(0, 1).Render(text)
 }
 
@@ -194,6 +197,9 @@ func hints(items ...string) string {
 
 // progressBar renders a fixed-width bar.
 func progressBar(width int, frac float64, fg lipgloss.TerminalColor) string {
+	if plain {
+		return pBar(width, frac)
+	}
 	if width < 1 {
 		return ""
 	}
@@ -402,6 +408,9 @@ func hrule(w int) string {
 
 // sectionTitle renders an uppercase section heading with a rule.
 func sectionTitle(title string, w int) string {
+	if plain {
+		return pHeading(title)
+	}
 	t := sLabel.Render(strings.ToUpper(title))
 	rest := w - lipgloss.Width(t) - 1
 	if rest < 1 {

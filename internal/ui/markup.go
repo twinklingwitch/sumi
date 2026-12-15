@@ -30,6 +30,17 @@ func renderMarkup(src string, width int) string {
 		"i":          lipgloss.NewStyle().Foreground(cText).Italic(true),
 		"em":         lipgloss.NewStyle().Foreground(cText).Italic(true),
 	}
+	if plain {
+		for k := range styles {
+			styles[k] = lipgloss.NewStyle().Bold(true)
+		}
+		styles["radical"] = styles["radical"].Foreground(cRadical)
+		styles["kanji"] = styles["kanji"].Foreground(cKanji)
+		styles["vocabulary"] = styles["vocabulary"].Foreground(cVocab)
+		styles["ja"] = lipgloss.NewStyle()
+		styles["i"] = lipgloss.NewStyle().Italic(true)
+		styles["em"] = styles["i"]
+	}
 	var out strings.Builder
 	var stack []string
 	last := 0

@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -58,8 +59,13 @@ type App struct {
 
 	toasts  []toastEntry
 	palette *palette
-	help    bool
-	confirm *confirmMsg
+
+	// simple mode
+	cmdline    *textinput.Model
+	cmdHistory []string
+	histIdx    int
+	help       bool
+	confirm    *confirmMsg
 }
 
 // NewApp builds the root model.
@@ -96,6 +102,9 @@ func tick() tea.Cmd {
 func (a *App) top() Screen { return a.stack[len(a.stack)-1] }
 
 func (a *App) bodySize(s Screen) (int, int) {
+	if plain {
+		return a.w, max(1, a.h-3)
+	}
 	h := max(1, a.h-4)
 	if s.FullScreen() || a.w < 100 {
 		return a.w, h
@@ -362,6 +371,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.quit()
 
 	case tea.KeyMsg:
+		if plain {
+			return a.simpleKey(msg)
+		}
 		return a.handleKey(msg)
 	}
 
@@ -482,6 +494,9 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (a *App) View() string {
 	if a.w == 0 || a.h == 0 {
 		return ""
+	}
+	if plain {
+		return a.simpleView()
 	}
 	if a.w < 60 || a.h < 18 {
 		msg := sBold.Render("Sumi needs a larger window") + "\n" +

@@ -554,6 +554,9 @@ func saveSynonyms(env *Env, subjectID int, synonyms []string, added string) tea.
 // ── View ─────────────────────────────────────────────────────────────────
 
 func (q *quizScreen) View() string {
+	if plain {
+		return q.plainView()
+	}
 	if q.item == nil {
 		msg := sTitle.Render("Session complete") + "\n" + sMuted.Render("Saving your answers…")
 		return lipgloss.Place(q.w, q.h, lipgloss.Center, lipgloss.Center, msg)

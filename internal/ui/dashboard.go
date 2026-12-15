@@ -64,11 +64,28 @@ func (d *dashboardScreen) Title() string    { return "Dashboard" }
 func (d *dashboardScreen) Capturing() bool  { return false }
 func (d *dashboardScreen) FullScreen() bool { return false }
 func (d *dashboardScreen) Keys() []key.Binding {
+	if plain {
+		return []key.Binding{
+			key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reviews")),
+			key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "lessons")),
+			key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "practice")),
+			key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "search")),
+			key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "levels")),
+			key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "stats")),
+			key.NewBinding(key.WithKeys(","), key.WithHelp(",", "settings")),
+		}
+	}
 	return []key.Binding{dashKeys.Reviews, dashKeys.Lessons, dashKeys.Practice}
 }
 
 func (d *dashboardScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 	if k, ok := msg.(tea.KeyMsg); ok {
+		if plain {
+			if ks := k.String(); ks == "g" || ks == "G" || ks == "ctrl+d" || ks == "ctrl+u" {
+				d.scroll = pagerKey(ks, d.scroll, 1000, d.h)
+				return d, nil
+			}
+		}
 		switch k.String() {
 		case "down", "j":
 			d.scroll++
@@ -155,6 +172,9 @@ func computeLevelStatus(st *store.Store, level int) levelStatus {
 }
 
 func (d *dashboardScreen) View() string {
+	if plain {
+		return d.plainView()
+	}
 	st := d.env.Store
 	now := time.Now()
 	u := st.User()

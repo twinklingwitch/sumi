@@ -36,6 +36,13 @@ func newSearch(env *Env) *searchScreen {
 	return s
 }
 
+// setQuery replaces the query and reruns the search.
+func (s *searchScreen) setQuery(q string) {
+	s.input.SetValue(q)
+	s.input.CursorEnd()
+	s.run()
+}
+
 func (s *searchScreen) Init() tea.Cmd    { return textinput.Blink }
 func (s *searchScreen) SetSize(w, h int) { s.w, s.h = w, h }
 func (s *searchScreen) Title() string    { return "Search" }
@@ -187,6 +194,14 @@ func (s *searchScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			switch msg.String() {
 			case "i", "/":
 				return s, s.input.Focus()
+			case "g":
+				s.cursor = 0
+			case "G":
+				s.cursor = max(0, len(s.results)-1)
+			case "ctrl+d":
+				s.cursor = min(max(0, len(s.results)-1), s.cursor+s.h/2)
+			case "ctrl+u":
+				s.cursor = max(0, s.cursor-s.h/2)
 			case "j":
 				s.cursor = min(len(s.results)-1, s.cursor+1)
 			case "k":
@@ -206,6 +221,9 @@ func (s *searchScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 }
 
 func (s *searchScreen) View() string {
+	if plain {
+		return s.plainView()
+	}
 	w := s.w - 4
 	border := cBorder
 	if s.input.Focused() {
