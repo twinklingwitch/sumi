@@ -445,7 +445,23 @@ func (s *Store) AvailableReviews(now time.Time) []Assignment {
 		}
 		out = append(out, *a)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].AvailableAt.Before(*out[j].AvailableAt) })
+	// Many reviews share a due time; break ties deterministically so the
+	// order doesn't change between renders.
+	subj := s.subjects.Subjects
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if !a.AvailableAt.Equal(*b.AvailableAt) {
+			return a.AvailableAt.Before(*b.AvailableAt)
+		}
+		sa, sb := subj[a.SubjectID], subj[b.SubjectID]
+		if sa.Level != sb.Level {
+			return sa.Level < sb.Level
+		}
+		if ta, tb := TypeRank(sa.Object), TypeRank(sb.Object); ta != tb {
+			return ta < tb
+		}
+		return a.SubjectID < b.SubjectID
+	})
 	return out
 }
 
@@ -729,7 +745,12 @@ func (s *Store) RecentMistakes(since time.Time, n int) []*Subject {
 			ps = append(ps, pair{s.subjects.Subjects[st.SubjectID], st.UpdatedAt})
 		}
 	}
-	sort.Slice(ps, func(i, j int) bool { return ps[i].at.After(ps[j].at) })
+	sort.Slice(ps, func(i, j int) bool {
+		if !ps[i].at.Equal(ps[j].at) {
+			return ps[i].at.After(ps[j].at)
+		}
+		return ps[i].sub.ID < ps[j].sub.ID
+	})
 	var out []*Subject
 	for i := 0; i < len(ps) && i < n; i++ {
 		out = append(out, ps[i].sub)

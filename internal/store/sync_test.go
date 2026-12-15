@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,5 +94,39 @@ func TestUnauthorized(t *testing.T) {
 	c.BaseURL = srv.URL()
 	if _, err := c.User(context.Background()); err != api.ErrUnauthorized {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Queries are drawn from maps; their order must not change between calls,
+// or lists in the UI reshuffle on every redraw.
+func TestQueryOrderIsStable(t *testing.T) {
+	srv := demo.Start()
+	defer srv.Close()
+	c := api.New(demo.Token, "sumi-test")
+	c.BaseURL = srv.URL()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Sync(context.Background(), c, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	ids := func() string {
+		var b strings.Builder
+		for _, a := range st.AvailableReviews(now) {
+			fmt.Fprint(&b, a.SubjectID, ",")
+		}
+		b.WriteString("|")
+		for _, s := range st.RecentMistakes(now.Add(-72*time.Hour), 50) {
+			fmt.Fprint(&b, s.ID, ",")
+		}
+		return b.String()
+	}
+	first := ids()
+	for i := 0; i < 50; i++ {
+		if got := ids(); got != first {
+			t.Fatalf("order changed between calls:\n%s\n%s", first, got)
+		}
 	}
 }
