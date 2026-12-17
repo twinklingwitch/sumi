@@ -62,6 +62,9 @@ type submitResultMsg struct {
 	err     error
 }
 
+// quizFinishMsg asks the quiz to end (sent when an exit is confirmed).
+type quizFinishMsg struct{}
+
 type synonymSavedMsg struct {
 	subjectID int
 	synonym   string
@@ -88,10 +91,13 @@ type quizScreen struct {
 	showInfo   bool
 	infoScroll int
 
-	outcomes  map[*session.Item]*outcome
-	order     []*session.Item
-	started   time.Time
-	inFlight  int
+	outcomes map[*session.Item]*outcome
+	order    []*session.Item
+	started  time.Time
+	inFlight int
+	// pending is an item completed by the current answer. It is sent to
+	// WaniKani only when the learner moves on, so the answer can be undone.
+	pending   *session.Item
 	finishing bool
 
 	// next builds a follow-up screen offered on the summary (lessons).
@@ -99,7 +105,7 @@ type quizScreen struct {
 }
 
 var quizKeys = struct {
-	Submit, Next, Info, Audio, Synonym, WrapUp, Exit, Open, ScrollUp, ScrollDown key.Binding
+	Submit, Next, Info, Audio, Synonym, WrapUp, Exit, Open, ScrollUp, ScrollDown, Undo key.Binding
 }{
 	Submit:     key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "submit")),
 	Next:       key.NewBinding(key.WithKeys("enter", " "), key.WithHelp("enter", "next")),
@@ -111,6 +117,7 @@ var quizKeys = struct {
 	Open:       key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "open on web")),
 	ScrollUp:   key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/↓", "scroll info")),
 	ScrollDown: key.NewBinding(key.WithKeys("down", "j")),
+	Undo:       key.NewBinding(key.WithKeys("u", "backspace", "ctrl+z"), key.WithHelp("u", "undo")),
 }
 
 func newQuiz(env *Env, mode quizMode, items []*session.Item, title string) *quizScreen {
@@ -186,7 +193,11 @@ func (q *quizScreen) Keys() []key.Binding {
 			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
 		}
 	}
-	ks := []key.Binding{quizKeys.Next, quizKeys.Info}
+	ks := []key.Binding{quizKeys.Next}
+	if q.canUndo() {
+		ks = append(ks, quizKeys.Undo)
+	}
+	ks = append(ks, quizKeys.Info)
 	if q.item != nil && len(q.item.Subject.PronunciationAudios) > 0 {
 		ks = append(ks, quizKeys.Audio)
 	}
@@ -255,6 +266,8 @@ func (q *quizScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			cmds = append(cmds, q.finish())
 		}
 		return q, tea.Batch(cmds...)
+	case quizFinishMsg:
+		return q, q.finish()
 	case synonymSavedMsg:
 		if msg.err != nil {
 			return q, toast("Couldn't save synonym: "+shortErr(msg.err), toastError)
@@ -335,11 +348,14 @@ func (q *quizScreen) handleKey(msg tea.KeyMsg) (Screen, tea.Cmd) {
 	case stateAnswered:
 		switch {
 		case key.Matches(msg, quizKeys.Next):
+			send := q.flush()
 			q.advance()
 			if q.item == nil {
-				return q, q.finish()
+				return q, tea.Batch(send, q.finish())
 			}
-			return q, q.prefetch()
+			return q, tea.Batch(send, q.prefetch())
+		case key.Matches(msg, quizKeys.Undo):
+			return q, q.undo()
 		case key.Matches(msg, quizKeys.Info):
 			q.showInfo = !q.showInfo
 			q.infoScroll = 0
@@ -418,9 +434,83 @@ func (q *quizScreen) submit() tea.Cmd {
 		cmds = append(cmds, q.playAudio())
 	}
 	if finished {
-		cmds = append(cmds, q.complete(it))
+		// Held until the learner moves on, so a typo can still be undone.
+		q.pending = it
+		o := q.outcomes[it]
+		switch q.mode {
+		case modeReview:
+			o.toStage = session.ProjectedStage(it.SRSStage, it.MeaningWrong, it.ReadingWrong)
+		case modeLessonQuiz:
+			o.toStage = 1
+		}
 	}
 	return tea.Batch(cmds...)
+}
+
+func (q *quizScreen) canUndo() bool {
+	return q.state == stateAnswered && q.env.Settings.AllowUndo && q.sess.CanUndo()
+}
+
+// undo takes back the last answer and puts it back in the field for editing.
+func (q *quizScreen) undo() tea.Cmd {
+	if !q.env.Settings.AllowUndo {
+		return toast("Undo is turned off (allow_undo in settings)", toastInfo)
+	}
+	it := q.item
+	if q.state != stateAnswered || it == nil || !q.sess.Undo() {
+		return nil
+	}
+	if q.pending == it {
+		q.pending = nil
+	}
+	if it.AnsweredQuestion == 0 {
+		delete(q.outcomes, it)
+		for i, o := range q.order {
+			if o == it {
+				q.order = append(q.order[:i], q.order[i+1:]...)
+				break
+			}
+		}
+	} else if o := q.outcomes[it]; o != nil {
+		o.toStage = o.fromStage
+	}
+	q.state = stateAsking
+	q.result = answer.Result{}
+	q.notice = ""
+	q.showInfo = false
+	q.infoScroll = 0
+	q.input.SetValue(q.answer)
+	q.input.CursorEnd()
+	q.input.Focus()
+	return textinput.Blink
+}
+
+// flush sends the held item, if any.
+func (q *quizScreen) flush() tea.Cmd {
+	if q.pending == nil {
+		return nil
+	}
+	it := q.pending
+	q.pending = nil
+	return q.complete(it)
+}
+
+// persistPending queues the held item for the next sync. It is used when
+// the program exits before the item could be sent.
+func (q *quizScreen) persistPending() {
+	it := q.pending
+	if it == nil {
+		return
+	}
+	q.pending = nil
+	now := time.Now()
+	switch q.mode {
+	case modeReview:
+		q.env.Store.Enqueue(store.PendingOp{Kind: "review", AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID,
+			IncorrectMeaning: it.MeaningWrong, IncorrectReading: it.ReadingWrong, CreatedAt: now})
+	case modeLessonQuiz:
+		q.env.Store.Enqueue(store.PendingOp{Kind: "start", AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID, CreatedAt: now})
+	}
 }
 
 // complete persists a finished item according to the session mode.
@@ -506,11 +596,15 @@ func (q *quizScreen) confirmExit() tea.Cmd {
 		body += " Lessons only count once their quiz is passed."
 	}
 	return func() tea.Msg {
-		return confirmMsg{title: "End " + strings.ToLower(q.mode.label()) + "?", body: body, yes: q.finish()}
+		return confirmMsg{title: "End " + strings.ToLower(q.mode.label()) + "?", body: body, yes: func() tea.Msg { return quizFinishMsg{} }}
 	}
 }
 
 func (q *quizScreen) finish() tea.Cmd {
+	if send := q.flush(); send != nil {
+		q.finishing = true
+		return send
+	}
 	if q.inFlight > 0 {
 		q.finishing = true
 		return nil

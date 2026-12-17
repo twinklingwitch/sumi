@@ -82,6 +82,7 @@ var settingsList = []setting{
 			s.ActiveQueueSize = max(1, min(100, s.ActiveQueueSize+d*step))
 		}},
 	boolSetting("Study", "Show item info on mistakes", "Expand the item's details automatically after a wrong answer.", func(s *config.Settings) *bool { return &s.AutoExpandInfo }),
+	boolSetting("Study", "Allow undo", "Take back an answer with u (or backspace) until you move to the next question, for typos.", func(s *config.Settings) *bool { return &s.AllowUndo }),
 	boolSetting("Study", "SRS stage indicator", "Show the current SRS stage on the review card.", func(s *config.Settings) *bool { return &s.ShowSRSIndicator }),
 	boolSetting("Audio", "Autoplay pronunciation", "Play vocabulary audio after a correct reading answer.", func(s *config.Settings) *bool { return &s.AutoplayAudio }),
 	{section: "Audio", label: "Preferred voice", desc: "Choose which voice actor to prefer when several recordings exist.",

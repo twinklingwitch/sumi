@@ -7,6 +7,10 @@
   `[y/n]` prompts on the message line, and a vim-style `:` command line with abbreviations,
   tab completion, history and `:set`.
 - `--no-color`, and the `NO_COLOR` environment variable, disable colour.
+- Undo in reviews, lesson quizzes and practice: `u` (or `backspace`) takes back the last answer
+  and puts it back in the field for editing. Completed items are now sent to WaniKani when you
+  move to the next question rather than immediately, so even an item's final answer can be undone.
+  Answers held this way are queued for the next sync if Sumi exits. Turn it off with `allow_undo`.
 - Review and recent-mistake lists keep a stable order instead of reshuffling on every redraw.
 
 ## 1.0.0

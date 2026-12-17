@@ -85,3 +85,42 @@ func TestProjectedStage(t *testing.T) {
 		}
 	}
 }
+
+func TestUndo(t *testing.T) {
+	items := []*Item{mk(1, api.ObjectKanji), mk(2, api.ObjectRadical)}
+	s := New(items, Options{ActiveSize: 2, QuestionOrder: "meaning_first", Seed: 3})
+
+	// Undo a wrong answer: the item is as if it was never answered.
+	it, q, _ := s.Next()
+	s.Answer(false)
+	if !s.CanUndo() || !s.Undo() {
+		t.Fatal("undo should be possible right after answering")
+	}
+	if it.Wrong() || it.AnsweredQuestion != 0 {
+		t.Fatalf("item not restored: %+v", it)
+	}
+	if cur, cq, _ := s.Current(); cur != it || cq != q {
+		t.Fatal("the same question should be current again")
+	}
+	if s.CanUndo() {
+		t.Fatal("only one level of undo")
+	}
+
+	// Undo an answer that completed an item: it returns to the active window.
+	r := New([]*Item{mk(9, api.ObjectRadical)}, Options{ActiveSize: 1, Seed: 1})
+	rad, _, _ := r.Next()
+	if _, fin := r.Answer(true); !fin || len(r.Completed()) != 1 {
+		t.Fatal("a radical completes with one correct answer")
+	}
+	r.Undo()
+	if rad.Done() || len(r.Completed()) != 0 || len(r.Active()) != 1 {
+		t.Fatalf("undo of a completing answer failed: done=%v completed=%d active=%d", rad.Done(), len(r.Completed()), len(r.Active()))
+	}
+
+	// After Next, the answer is final.
+	s.Answer(true)
+	s.Next()
+	if s.CanUndo() {
+		t.Fatal("undo must not survive Next")
+	}
+}

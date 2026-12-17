@@ -253,3 +253,92 @@ func TestSynonymFromDetail(t *testing.T) {
 		t.Fatalf("synonyms = %v", syn)
 	}
 }
+
+func TestUndoInReviews(t *testing.T) {
+	h, done := newHarness(t, 120, 40)
+	defer done()
+	st := h.app.env.Store
+	h.key("R")
+	q := h.app.top().(*quizScreen)
+
+	// A typo: undo puts the answer back for editing and leaves no mark.
+	it, qt := q.item, q.q
+	typo := "definitely wrong"
+	if qt == session.Reading {
+		typo = "ぬぬ"
+	}
+	q.input.SetValue(typo)
+	h.key("enter")
+	if !it.Wrong() || !q.canUndo() {
+		t.Fatal("expected a wrong, undoable answer")
+	}
+	h.key("u")
+	if q.state != stateAsking || it.Wrong() || q.input.Value() != typo {
+		t.Fatalf("undo failed: state=%v wrong=%v input=%q", q.state, it.Wrong(), q.input.Value())
+	}
+	if q.item != it || q.q != qt {
+		t.Fatal("undo should return to the same question")
+	}
+
+	// Finish an item; it must not be sent until we move on, and undoing the
+	// final answer must mean it is never sent.
+	before := st.Assignment(it.Subject.ID).SRSStage
+	for !it.Done() {
+		if q.item != it {
+			q.input.SetValue(correctAnswer(q.item, q.q))
+			h.key("enter", "enter")
+			continue
+		}
+		q.input.SetValue(correctAnswer(it, q.q))
+		h.key("enter")
+		if !it.Done() {
+			h.key("enter")
+		}
+	}
+	if q.pending != it {
+		t.Fatal("completed item should be held until the next question")
+	}
+	if got := st.Assignment(it.Subject.ID).SRSStage; got != before {
+		t.Fatalf("item was sent before moving on: stage %d → %d", before, got)
+	}
+	h.key("u")
+	if it.Done() || q.pending != nil {
+		t.Fatal("undo should take back the completing answer")
+	}
+	q.input.SetValue(correctAnswer(it, q.q))
+	h.key("enter")
+	h.key("enter") // move on: now it is sent
+	if got := st.Assignment(it.Subject.ID).SRSStage; got != before+1 {
+		t.Fatalf("after moving on the review should be submitted once: stage %d → %d", before, got)
+	}
+
+	// Quitting with an answer held queues it for the next sync.
+	for q.pending == nil && q.item != nil {
+		q.input.SetValue(correctAnswer(q.item, q.q))
+		h.key("enter")
+		if q.pending == nil {
+			h.key("enter")
+		}
+	}
+	h.app.quit()
+	if n := len(st.Pending()); n != 1 {
+		t.Fatalf("held answer should be queued on quit, pending=%d", n)
+	}
+}
+
+func TestUndoCanBeDisabled(t *testing.T) {
+	h, done := newHarness(t, 120, 40)
+	defer done()
+	h.app.env.Settings.AllowUndo = false
+	h.key("R")
+	q := h.app.top().(*quizScreen)
+	typo := "definitely wrong"
+	if q.q == session.Reading {
+		typo = "ぬぬ"
+	}
+	q.input.SetValue(typo)
+	h.key("enter", "u")
+	if q.state != stateAnswered || q.canUndo() {
+		t.Fatal("undo should be unavailable when allow_undo is off")
+	}
+}

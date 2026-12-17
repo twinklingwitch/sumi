@@ -392,6 +392,17 @@ func (a *App) quit() tea.Cmd {
 	if a.syncCancel != nil {
 		a.syncCancel()
 	}
+	// An answer held for undo is queued so it is sent on the next sync.
+	for _, s := range a.stack {
+		switch s := s.(type) {
+		case *quizScreen:
+			s.persistPending()
+		case *lessonScreen:
+			if s.quiz != nil {
+				s.quiz.persistPending()
+			}
+		}
+	}
 	_ = a.env.Store.SaveProgress()
 	return tea.Quit
 }

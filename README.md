@@ -153,6 +153,7 @@ list.
 | Key | Action |
 |---|---|
 | `enter` | Submit, then continue |
+| `u` / `backspace` | Undo the answer (for typos), until you move on |
 | `i` | Toggle item info (`↑`/`↓` to scroll) |
 | `p` | Play pronunciation |
 | `a` | Add the answer (or anything else) as a synonym |
@@ -220,6 +221,7 @@ Settings are edited in the app (`,`) and stored as JSON:
 | `auto_sync_minutes` | `15` | Background sync interval (0 disables it) |
 | `theme` | `auto` | `dark` or `light` to override detection |
 | `confirm_quit_in_session` | `true` | Confirm before leaving a session early |
+| `allow_undo` | `true` | Allow taking back an answer before moving on |
 | `simple` | `false` | Start in simple mode (`--simple` / `--simple=false` override it) |
 
 </details>

@@ -84,6 +84,8 @@ type Session struct {
 	curQ Question
 	// last item asked, so we avoid immediately repeating it.
 	last *Item
+	// undo holds the state before the most recent answer, until Next.
+	undo *undoState
 
 	Total int
 }
@@ -185,8 +187,40 @@ func (s *Session) Current() (*Item, Question, bool) {
 	return s.cur, s.curQ, true
 }
 
+type undoState struct {
+	item      *Item
+	prev      Item
+	last      *Item
+	removedAt int // index in active the item was removed from, or -1
+}
+
+// CanUndo reports whether the last answer can still be taken back, which
+// is possible until the next question is asked.
+func (s *Session) CanUndo() bool { return s.undo != nil }
+
+// Undo takes back the last answer, restoring the item (and returning it to
+// the active window if that answer completed it). The same question becomes
+// current again.
+func (s *Session) Undo() bool {
+	u := s.undo
+	if u == nil {
+		return false
+	}
+	*u.item = u.prev
+	s.last = u.last
+	if u.removedAt >= 0 {
+		s.done = s.done[:len(s.done)-1]
+		i := min(u.removedAt, len(s.active))
+		s.active = append(s.active[:i], append([]*Item{u.item}, s.active[i:]...)...)
+	}
+	s.cur = u.item
+	s.undo = nil
+	return true
+}
+
 // Next selects the next question. It returns false when the session is over.
 func (s *Session) Next() (*Item, Question, bool) {
+	s.undo = nil
 	s.fill()
 	if len(s.active) == 0 {
 		s.cur = nil
@@ -235,6 +269,7 @@ func (s *Session) Answer(correct bool) (*Item, bool) {
 	if it == nil {
 		return nil, false
 	}
+	s.undo = &undoState{item: it, prev: *it, last: s.last, removedAt: -1}
 	it.AnsweredQuestion++
 	if correct {
 		if s.curQ == Meaning {
@@ -254,6 +289,7 @@ func (s *Session) Answer(correct bool) (*Item, bool) {
 		for i, a := range s.active {
 			if a == it {
 				s.active = append(s.active[:i], s.active[i+1:]...)
+				s.undo.removedAt = i
 				break
 			}
 		}

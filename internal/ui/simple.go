@@ -698,6 +698,7 @@ func newHelp(a *App) *helpScreen {
 		"",
 		pHeading("Reviews and lessons"),
 		row("enter", "submit answer, then next"),
+		row("u, backspace", "undo the answer (before moving on)"),
 		row("i", "item info after answering"),
 		row("p", "play pronunciation"),
 		row("a", "add a synonym"),

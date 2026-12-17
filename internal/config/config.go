@@ -47,6 +47,7 @@ type Settings struct {
 	Theme            string `json:"theme"`
 	ConfirmQuit      bool   `json:"confirm_quit_in_session"`
 	Simple           bool   `json:"simple"`
+	AllowUndo        bool   `json:"allow_undo"`
 }
 
 // Defaults returns the factory settings.
@@ -66,6 +67,7 @@ func Defaults() Settings {
 		AutoSyncMinutes:  15,
 		Theme:            ThemeAuto,
 		ConfirmQuit:      true,
+		AllowUndo:        true,
 	}
 }
 
