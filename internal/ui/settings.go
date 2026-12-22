@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -132,20 +133,33 @@ var settingsList = []setting{
 	{section: "Account", label: "Full resync", desc: "Discard sync cursors and re-download everything. Useful if data looks out of date.",
 		action: func(*Env) tea.Cmd { return func() tea.Msg { return requestSyncMsg{full: true} } }},
 	{section: "Account", label: "Sign out", desc: "Remove the stored API token and local cache from this machine.",
-		action: func(*Env) tea.Cmd {
-			return func() tea.Msg {
-				return confirmMsg{title: "Sign out?", body: "Your API token and the local cache will be removed from this machine. Queued offline answers will be lost.", yes: func() tea.Msg { return logoutMsg{} }, danger: true}
-			}
-		}},
+		action: confirmSignOut},
 }
+
+// confirmSignOut asks before signing out, saying what would be lost.
+func confirmSignOut(env *Env) tea.Cmd {
+	body := "Your API token and the local cache will be removed from this machine."
+	if n := len(env.Store.Pending()); n > 0 {
+		body += fmt.Sprintf(" %s not sent to WaniKani yet will be lost.", plural(n, "answer"))
+	}
+	return func() tea.Msg {
+		return confirmMsg{title: "Sign out?", body: body, yes: func() tea.Msg { return logoutMsg{} }, danger: true}
+	}
+}
+
+// detectDark reports the terminal's own background, before any override.
+var detectDark = sync.OnceValue(lipgloss.HasDarkBackground)
 
 // ApplyTheme forces light/dark rendering or restores auto-detection.
 func ApplyTheme(theme string) {
+	dark := detectDark()
 	switch theme {
 	case config.ThemeDark:
 		lipgloss.SetHasDarkBackground(true)
 	case config.ThemeLight:
 		lipgloss.SetHasDarkBackground(false)
+	default:
+		lipgloss.SetHasDarkBackground(dark)
 	}
 }
 
@@ -212,8 +226,13 @@ func (s *settingsScreen) View() string {
 		return s.plainView()
 	}
 	w := s.w - 4
+	narrow := w < 90
 	listW := min(64, w*3/5)
+	if narrow {
+		listW = min(64, w)
+	}
 	var rows []string
+	curRow := 0
 	section := ""
 	for i, it := range settingsList {
 		if it.section != section {
@@ -234,6 +253,7 @@ func (s *settingsScreen) View() string {
 		}
 		label := it.label
 		if i == s.cursor {
+			curRow = len(rows)
 			line := padRight(" "+label, listW-lipgloss.Width(val)-2) + val + " "
 			st := lipgloss.NewStyle().Background(cSurface).Foreground(cText).Bold(true)
 			if it.section == "Account" && it.label == "Sign out" {
@@ -249,8 +269,22 @@ func (s *settingsScreen) View() string {
 		}
 	}
 
-	// Detail pane.
+	// The list scrolls to keep the selected row on screen.
+	visible := func(room int) string {
+		room = max(1, room)
+		view, _ := pScroll(rows, curRow-room+2, room)
+		return strings.Join(view, "\n")
+	}
 	cur := settingsList[s.cursor]
+	if narrow {
+		foot := "\n" + sBold.Render(cur.label) + "\n" + wrapPlain(cur.desc, w, sMuted)
+		if s.err != nil {
+			foot += "\n" + sDanger.Render(truncate("Couldn't save: "+s.err.Error(), w))
+		}
+		return lipgloss.NewStyle().Padding(1, 2).Render(visible(s.h-2-lipgloss.Height(foot)) + "\n" + foot)
+	}
+
+	// Detail pane.
 	paneW := w - listW - 4
 	inner := paneW - 4
 	detail := []string{sBold.Render(cur.label), wrapPlain(cur.desc, inner, sMuted), ""}
@@ -292,10 +326,7 @@ func (s *settingsScreen) View() string {
 	}
 	pane := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(cBorder).Padding(0, 2).Width(paneW).Render(strings.Join(detail, "\n"))
 
-	body := lipgloss.JoinHorizontal(lipgloss.Top, lipgloss.NewStyle().Width(listW+2).Render(strings.Join(rows, "\n")), "  ", pane)
-	if w < 90 {
-		body = strings.Join(rows, "\n") + "\n\n" + strings.Join(detail[:2], "\n")
-	}
+	body := lipgloss.JoinHorizontal(lipgloss.Top, lipgloss.NewStyle().Width(listW+2).Render(visible(s.h-2)), "  ", pane)
 	return lipgloss.NewStyle().Padding(1, 2).Render(body)
 }
 

@@ -56,11 +56,6 @@ var (
 	sKey     = lipgloss.NewStyle().Foreground(cText).Bold(true)
 	sTitle   = lipgloss.NewStyle().Foreground(cText).Bold(true)
 	sSection = lipgloss.NewStyle().Foreground(cAccent).Bold(true)
-
-	sPanel = lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(cBorder).
-		Padding(0, 2)
 )
 
 // typeColor returns the color associated with a subject kind.

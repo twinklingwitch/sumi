@@ -23,6 +23,7 @@ const sidebarWidth = 24
 type syncProgressMsg store.Progress
 
 type syncDoneMsg struct {
+	id  int
 	rep store.SyncReport
 	err error
 }
@@ -55,13 +56,22 @@ type App struct {
 	syncProg   store.Progress
 	syncErr    error
 	syncCancel context.CancelFunc
-	spin       spinner.Model
+	// syncID tells the current sync's messages from those of one that was
+	// abandoned by signing out.
+	syncID      int
+	syncManual  bool // asked for by the user, so failures are always shown
+	lastSyncTry time.Time
+	spin        spinner.Model
+
+	// left holds sessions navigated away from while answers were in flight.
+	left []*quizScreen
 
 	toasts  []toastEntry
 	palette *palette
 
 	// simple mode
 	cmdline    *textinput.Model
+	cmdHint    string // completion candidates
 	cmdHistory []string
 	histIdx    int
 	help       bool
@@ -86,7 +96,7 @@ func NewApp(env *Env) *App {
 
 // Init implements tea.Model.
 func (a *App) Init() tea.Cmd {
-	cmds := []tea.Cmd{a.top().Init(), a.spin.Tick, tick(), tea.SetWindowTitle("Sumi · WaniKani")}
+	cmds := []tea.Cmd{a.top().Init(), tick(), tea.SetWindowTitle("Sumi · WaniKani")}
 	if _, ok := a.top().(*setupScreen); ok {
 		cmds = append(cmds, a.startSync(true))
 	} else if a.env.Client != nil && a.env.Client.Token != "" && a.env.Settings.SyncOnStartup {
@@ -117,10 +127,71 @@ func (a *App) resize(s Screen) {
 	s.SetSize(w, h)
 }
 
+// setRoot replaces the whole stack. Answers held for undo by a session that
+// is being left are sent first.
 func (a *App) setRoot(s Screen) tea.Cmd {
+	var cmds []tea.Cmd
+	if a.env.Client != nil {
+		for _, q := range a.quizzes() {
+			cmds = append(cmds, q.flush())
+			if len(q.sending) > 0 {
+				a.left = append(a.left, q)
+			}
+		}
+	}
 	a.stack = []Screen{s}
 	a.resize(s)
-	return s.Init()
+	return tea.Batch(append(cmds, s.Init())...)
+}
+
+// quizOf returns the quiz a screen is running, or nil.
+func quizOf(s Screen) *quizScreen {
+	switch s := s.(type) {
+	case *quizScreen:
+		return s
+	case *lessonScreen:
+		return s.quiz
+	}
+	return nil
+}
+
+// quizzes lists the quizzes on the stack.
+func (a *App) quizzes() []*quizScreen {
+	var out []*quizScreen
+	for _, s := range a.stack {
+		if q := quizOf(s); q != nil {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func isSession(s Screen) bool {
+	switch s.(type) {
+	case *quizScreen, *lessonScreen:
+		return true
+	}
+	return false
+}
+
+// submitted hands a submission's result to the quiz that made it, which may
+// be covered by another screen or already left.
+func (a *App) submitted(msg submitResultMsg) tea.Cmd {
+	var cmd tea.Cmd
+	for _, q := range append(a.quizzes(), a.left...) {
+		if q.sending[msg.item] {
+			_, cmd = q.Update(msg)
+			break
+		}
+	}
+	kept := a.left[:0]
+	for _, q := range a.left {
+		if len(q.sending) > 0 {
+			kept = append(kept, q)
+		}
+	}
+	a.left = kept
+	return tea.Batch(cmd, a.broadcast(dataChangedMsg{}))
 }
 
 func (a *App) pushScreen(s Screen) tea.Cmd {
@@ -155,12 +226,15 @@ func (a *App) startSync(full bool) tea.Cmd {
 	}
 	a.syncing = true
 	a.syncProg = store.Progress{Stage: "Connecting"}
+	a.lastSyncTry = time.Now()
+	a.syncID++
+	id, client := a.syncID, a.env.Client
 	ch := make(chan tea.Msg, 128)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	a.syncCancel = cancel
 	go func() {
 		defer cancel()
-		rep, err := a.env.Store.Sync(ctx, a.env.Client, full, func(p store.Progress) {
+		rep, err := a.env.Store.Sync(ctx, client, full, func(p store.Progress) {
 			select {
 			case ch <- syncProgressMsg(p):
 			default:
@@ -171,20 +245,23 @@ func (a *App) startSync(full bool) tea.Cmd {
 		} else {
 			a.env.Log.Printf("sync ok: %+v", rep)
 		}
-		ch <- syncDoneMsg{rep: rep, err: err}
+		for _, r := range rep.Reasons {
+			a.env.Log.Print("queued answer ", r)
+		}
+		ch <- syncDoneMsg{id: id, rep: rep, err: err}
 		close(ch)
 	}()
-	return waitSync(ch)
+	return tea.Batch(waitSync(ch, id), a.spin.Tick)
 }
 
-func waitSync(ch chan tea.Msg) tea.Cmd {
+func waitSync(ch chan tea.Msg, id int) tea.Cmd {
 	return func() tea.Msg {
 		m, ok := <-ch
 		if !ok {
 			return nil
 		}
 		if _, done := m.(syncDoneMsg); !done {
-			return syncBatch{m: m, ch: ch}
+			return syncBatch{id: id, m: m, ch: ch}
 		}
 		return m
 	}
@@ -192,6 +269,7 @@ func waitSync(ch chan tea.Msg) tea.Cmd {
 
 // syncBatch carries a progress message plus the channel to keep reading.
 type syncBatch struct {
+	id int
 	m  tea.Msg
 	ch chan tea.Msg
 }
@@ -246,6 +324,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case spinner.TickMsg:
+		// The header spinner animates only while syncing, so an idle app
+		// isn't redrawn a dozen times a second. Other spinners' ticks
+		// (sign-in, first sync) belong to the screen.
+		if msg.ID != a.spin.ID() {
+			break
+		}
+		if !a.syncing {
+			return a, nil
+		}
 		var cmd tea.Cmd
 		a.spin, cmd = a.spin.Update(msg)
 		return a, cmd
@@ -261,7 +348,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.toasts = kept
 		if m := a.env.Settings.AutoSyncMinutes; m > 0 && a.loggedIn() && !a.syncing &&
-			time.Since(a.env.Store.LastSync()) > time.Duration(m)*time.Minute {
+			time.Since(a.env.Store.LastSync()) > time.Duration(m)*time.Minute &&
+			time.Since(a.lastSyncTry) > time.Duration(m)*time.Minute {
 			cmds = append(cmds, a.startSync(false))
 		}
 		return a, tea.Batch(cmds...)
@@ -289,24 +377,40 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Tick(d+50*time.Millisecond, func(time.Time) tea.Msg { return toastExpireMsg{} })
 
 	case syncBatch:
+		if msg.id != a.syncID {
+			return a, waitSync(msg.ch, msg.id)
+		}
 		if p, ok := msg.m.(syncProgressMsg); ok {
 			a.syncProg = store.Progress(p)
 		}
 		ns, cmd := a.top().Update(msg.m)
 		a.stack[len(a.stack)-1] = ns
-		return a, tea.Batch(cmd, waitSync(msg.ch))
+		return a, tea.Batch(cmd, waitSync(msg.ch, msg.id))
 
 	case syncDoneMsg:
-		a.syncing = false
+		if msg.id != a.syncID {
+			return a, nil
+		}
+		// Repeating the same warning every few minutes while offline is
+		// noise; the header already says so.
+		announce := a.syncManual || a.syncErr == nil
+		a.syncing, a.syncManual = false, false
 		a.syncErr = msg.err
 		cmds := []tea.Cmd{a.broadcast(msg), a.broadcast(dataChangedMsg{})}
 		switch {
+		case msg.err != nil && !announce:
 		case errors.Is(msg.err, api.ErrUnauthorized):
 			cmds = append(cmds, toast("Your API token was rejected. Run `sumi login` or log in again.", toastError))
 		case msg.err != nil:
 			cmds = append(cmds, toast("Sync failed — working offline. "+shortErr(msg.err), toastWarn))
 		case msg.rep.Flushed > 0:
 			cmds = append(cmds, toast(fmt.Sprintf("Delivered %s queued while offline", plural(msg.rep.Flushed, "answer")), toastSuccess))
+		}
+		if msg.rep.Dropped > 0 {
+			cmds = append(cmds, toast(fmt.Sprintf("WaniKani declined %s queued earlier (already reviewed, or no longer due); see the log", plural(msg.rep.Dropped, "answer")), toastWarn))
+		}
+		if msg.rep.Blocked > 0 {
+			cmds = append(cmds, toast(fmt.Sprintf("%s can't be sent: this API token has no write permission", plural(msg.rep.Blocked, "queued answer")), toastWarn))
 		}
 		if _, ok := a.top().(*setupScreen); ok && msg.err == nil {
 			cmds = append(cmds, a.setRoot(newDashboard(a.env)))
@@ -317,7 +421,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.syncing {
 			return a, toast("A sync is already running", toastInfo)
 		}
-		return a, a.startSync(msg.full)
+		cmd := a.startSync(msg.full)
+		a.syncManual = a.syncing
+		return a, cmd
+
+	case submitResultMsg:
+		return a, a.submitted(msg)
 
 	case navMsg:
 		a.page = msg.page
@@ -327,10 +436,26 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.pushScreen(newDetail(a.env, msg.id))
 
 	case pushMsg:
+		if isSession(msg.screen) {
+			for _, s := range a.stack {
+				if isSession(s) {
+					return a, toast("Finish or end the current session first", toastInfo)
+				}
+			}
+		}
 		return a, a.pushScreen(msg.screen)
 
 	case replaceMsg:
-		a.stack[len(a.stack)-1] = msg.screen
+		i := len(a.stack) - 1
+		if msg.from != nil {
+			for i >= 0 && quizOf(a.stack[i]) != msg.from {
+				i--
+			}
+			if i < 0 {
+				return a, nil // the session was left
+			}
+		}
+		a.stack[i] = msg.screen
 		a.resize(msg.screen)
 		return a, msg.screen.Init()
 
@@ -357,15 +482,20 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.syncCancel != nil {
 			a.syncCancel()
 		}
-		_ = config.DeleteToken(a.env.Paths)
-		_ = a.env.Store.Clear()
+		a.syncing, a.syncManual, a.syncErr = false, false, nil
+		a.syncID++
 		a.env.Client = nil
+		a.left = nil
 		a.page = PageDashboard
-		return a, tea.Batch(a.setRoot(newLogin(a.env)), toast("Signed out and local cache cleared", toastInfo))
+		done := toast("Signed out and local cache cleared", toastInfo)
+		if err := errors.Join(config.DeleteToken(a.env.Paths), a.env.Store.Clear()); err != nil {
+			a.env.Log.Printf("sign out: %v", err)
+			done = toast("Signed out, but some local data couldn't be removed: "+shortErr(err), toastError)
+		}
+		return a, tea.Batch(a.setRoot(newLogin(a.env)), done)
 
 	case loggedInMsg:
-		a.setRoot(newSetup(a.env))
-		return a, tea.Batch(a.top().Init(), a.startSync(true))
+		return a, tea.Batch(a.setRoot(newSetup(a.env)), a.startSync(true))
 
 	case quitMsg:
 		return a, a.quit()
@@ -389,22 +519,33 @@ type clockMsg struct{}
 type quitMsg struct{}
 
 func (a *App) quit() tea.Cmd {
+	a.Shutdown()
+	return tea.Quit
+}
+
+// Shutdown saves everything still in memory. It also has to run when the
+// program ends without a quit command, for example on SIGTERM; calling it
+// twice is harmless.
+func (a *App) Shutdown() {
 	if a.syncCancel != nil {
 		a.syncCancel()
 	}
 	// An answer held for undo is queued so it is sent on the next sync.
-	for _, s := range a.stack {
-		switch s := s.(type) {
-		case *quizScreen:
-			s.persistPending()
-		case *lessonScreen:
-			if s.quiz != nil {
-				s.quiz.persistPending()
-			}
-		}
+	for _, q := range append(a.quizzes(), a.left...) {
+		q.persistPending()
 	}
-	_ = a.env.Store.SaveProgress()
-	return tea.Quit
+	if err := a.env.Store.SaveProgress(); err != nil {
+		a.env.Log.Printf("saving on exit: %v", err)
+	}
+}
+
+// displayVersion renders "1.2.0" as "v1.2.0" and leaves "dev+abc1234" alone.
+func displayVersion(v string) string {
+	v = strings.TrimPrefix(v, "v")
+	if v != "" && v[0] >= '0' && v[0] <= '9' {
+		return "v" + v
+	}
+	return v
 }
 
 func shortErr(err error) string {
@@ -456,7 +597,7 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				a.palette = newPalette(a, min(64, a.w-4))
 				return a, nil
 			case key.Matches(msg, globalKeys.Sync):
-				return a, a.startSync(false)
+				return a, func() tea.Msg { return requestSyncMsg{} }
 			}
 			if !s.FullScreen() {
 				switch {
@@ -490,9 +631,12 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-	} else if key.Matches(msg, globalKeys.Palette) && msg.String() == "ctrl+k" && a.loggedIn() {
-		a.palette = newPalette(a, min(64, a.w-4))
-		return a, nil
+	} else if msg.String() == "ctrl+k" && a.loggedIn() {
+		// Navigating away from the first sync would leave an empty library.
+		if _, setup := s.(*setupScreen); !setup {
+			a.palette = newPalette(a, min(64, a.w-4))
+			return a, nil
+		}
 	}
 	ns, cmd := s.Update(msg)
 	a.stack[len(a.stack)-1] = ns
@@ -669,7 +813,7 @@ func (a *App) footer() string {
 			parts = append(parts, kbd("ctrl+k", "commands"))
 		}
 	}
-	right := sFaint.Render("v" + strings.TrimPrefix(a.env.Version, "v"))
+	right := sFaint.Render(displayVersion(a.env.Version))
 	if p := len(a.env.Store.Pending()); p > 0 {
 		right = sWarn.Render(fmt.Sprintf("%d pending", p)) + sFaint.Render("  ·  ") + right
 	}

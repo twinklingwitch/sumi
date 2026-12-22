@@ -97,7 +97,9 @@ type quizScreen struct {
 	inFlight int
 	// pending is an item completed by the current answer. It is sent to
 	// WaniKani only when the learner moves on, so the answer can be undone.
-	pending   *session.Item
+	pending *session.Item
+	// sending holds items whose submission hasn't returned yet.
+	sending   map[*session.Item]bool
 	finishing bool
 
 	// next builds a follow-up screen offered on the summary (lessons).
@@ -142,6 +144,7 @@ func newQuiz(env *Env, mode quizMode, items []*session.Item, title string) *quiz
 			BackToBack:    env.Settings.BackToBack,
 		}),
 		outcomes: map[*session.Item]*outcome{},
+		sending:  map[*session.Item]bool{},
 		started:  time.Now(),
 	}
 	q.advance()
@@ -250,14 +253,17 @@ func (q *quizScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 	switch msg := msg.(type) {
 	case submitResultMsg:
 		q.inFlight--
+		delete(q.sending, msg.item)
 		if o := q.outcomes[msg.item]; o != nil {
 			o.toStage, o.queued = msg.toStage, msg.queued
-			if msg.err != nil {
+			if msg.err != nil && !msg.queued {
 				o.failed = shortErr(msg.err)
 			}
 		}
 		var cmds []tea.Cmd
-		if msg.queued {
+		if msg.queued && lacksAccess(msg.err) {
+			cmds = append(cmds, toast("Your API token isn't allowed to submit answers. This one is kept in the queue.", toastError))
+		} else if msg.queued {
 			cmds = append(cmds, toast("Offline — answer saved and will sync later", toastWarn))
 		} else if msg.err != nil {
 			cmds = append(cmds, toast("WaniKani rejected an answer: "+shortErr(msg.err), toastError))
@@ -333,11 +339,14 @@ func (q *quizScreen) handleKey(msg tea.KeyMsg) (Screen, tea.Cmd) {
 		var cmd tea.Cmd
 		q.input, cmd = q.input.Update(msg)
 		if q.q == session.Reading {
-			v := q.input.Value()
-			conv := kana.ToHiragana(v, false)
-			if conv != v {
-				q.input.SetValue(conv)
-				q.input.CursorEnd()
+			// Convert up to the cursor only, so that fixing a letter in the
+			// middle doesn't throw the cursor to the end.
+			v := []rune(q.input.Value())
+			at := min(q.input.Position(), len(v))
+			head := string(v[:at])
+			if conv := kana.ToHiragana(head, false); conv != head {
+				q.input.SetValue(conv + string(v[at:]))
+				q.input.SetCursor(len([]rune(conv)))
 			}
 		}
 		if q.notice != "" && q.result.Verdict == answer.Retry {
@@ -436,13 +445,7 @@ func (q *quizScreen) submit() tea.Cmd {
 	if finished {
 		// Held until the learner moves on, so a typo can still be undone.
 		q.pending = it
-		o := q.outcomes[it]
-		switch q.mode {
-		case modeReview:
-			o.toStage = session.ProjectedStage(it.SRSStage, it.MeaningWrong, it.ReadingWrong)
-		case modeLessonQuiz:
-			o.toStage = 1
-		}
+		q.outcomes[it].toStage = q.expectedStage(it)
 	}
 	return tea.Batch(cmds...)
 }
@@ -498,75 +501,108 @@ func (q *quizScreen) flush() tea.Cmd {
 // persistPending queues the held item for the next sync. It is used when
 // the program exits before the item could be sent.
 func (q *quizScreen) persistPending() {
-	it := q.pending
-	if it == nil {
-		return
+	items := make([]*session.Item, 0, len(q.sending)+1)
+	if q.pending != nil {
+		items = append(items, q.pending)
+		q.pending = nil
 	}
-	q.pending = nil
-	now := time.Now()
-	switch q.mode {
-	case modeReview:
-		q.env.Store.Enqueue(store.PendingOp{Kind: "review", AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID,
-			IncorrectMeaning: it.MeaningWrong, IncorrectReading: it.ReadingWrong, CreatedAt: now})
-	case modeLessonQuiz:
-		q.env.Store.Enqueue(store.PendingOp{Kind: "start", AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID, CreatedAt: now})
+	// A submission still in flight may or may not reach WaniKani; queue it
+	// anyway. If it did arrive, the queued copy is declined and dropped.
+	for it := range q.sending {
+		items = append(items, it)
+	}
+	q.sending = map[*session.Item]bool{}
+	for _, it := range items {
+		q.queue(it)
 	}
 }
 
-// complete persists a finished item according to the session mode.
-func (q *quizScreen) complete(it *session.Item) tea.Cmd {
-	env := q.env
-	o := q.outcomes[it]
+func (q *quizScreen) queue(it *session.Item) {
+	if q.mode != modePractice {
+		q.env.Store.Enqueue(q.pendingOp(it, time.Now()))
+	}
+}
+
+// pendingOp describes the write that records it.
+func (q *quizScreen) pendingOp(it *session.Item, at time.Time) store.PendingOp {
+	op := store.PendingOp{Kind: "start", AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID, CreatedAt: at}
+	if q.mode == modeReview {
+		op.Kind = "review"
+		op.IncorrectMeaning, op.IncorrectReading = it.MeaningWrong, it.ReadingWrong
+	}
+	return op
+}
+
+// expectedStage is where it should land, before WaniKani confirms.
+func (q *quizScreen) expectedStage(it *session.Item) int {
 	switch q.mode {
 	case modeReview:
-		o.toStage = session.ProjectedStage(it.SRSStage, it.MeaningWrong, it.ReadingWrong)
-		q.inFlight++
-		return func() tea.Msg {
-			now := time.Now()
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			res, err := env.Client.CreateReview(ctx, api.ReviewInput{
-				AssignmentID:            it.AssignmentID,
-				IncorrectMeaningAnswers: it.MeaningWrong,
-				IncorrectReadingAnswers: it.ReadingWrong,
-				CreatedAt:               &now,
-			})
-			proj := session.ProjectedStage(it.SRSStage, it.MeaningWrong, it.ReadingWrong)
-			if err != nil {
-				env.Log.Printf("review submit failed for assignment %d: %v", it.AssignmentID, err)
-				if isTransient(err) {
-					env.Store.Enqueue(store.PendingOp{Kind: "review", AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID,
-						IncorrectMeaning: it.MeaningWrong, IncorrectReading: it.ReadingWrong, CreatedAt: now})
-					return submitResultMsg{item: it, toStage: proj, queued: true}
-				}
-				return submitResultMsg{item: it, toStage: it.SRSStage, err: err}
-			}
-			env.Store.ApplyReviewResult(res)
-			_ = env.Store.SaveProgress()
-			return submitResultMsg{item: it, toStage: res.Data.EndingSRSStage}
-		}
+		return session.ProjectedStage(it.SRSStage, it.MeaningWrong, it.ReadingWrong)
 	case modeLessonQuiz:
-		o.toStage = 1
-		q.inFlight++
-		return func() tea.Msg {
-			now := time.Now()
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			res, err := env.Client.StartAssignment(ctx, it.AssignmentID, &now)
-			if err != nil {
-				env.Log.Printf("lesson start failed for assignment %d: %v", it.AssignmentID, err)
-				if isTransient(err) {
-					env.Store.Enqueue(store.PendingOp{Kind: "start", AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID, CreatedAt: now})
-					return submitResultMsg{item: it, toStage: 1, queued: true}
-				}
-				return submitResultMsg{item: it, toStage: 0, err: err}
-			}
-			env.Store.PutAssignment(*res)
-			_ = env.Store.SaveProgress()
-			return submitResultMsg{item: it, toStage: res.Data.SRSStage}
-		}
+		return 1
 	}
-	return nil
+	return it.SRSStage
+}
+
+// complete sends a finished item to WaniKani, or queues it when that isn't
+// possible right now. Practice has nothing to send.
+func (q *quizScreen) complete(it *session.Item) tea.Cmd {
+	if q.mode == modePractice {
+		return nil
+	}
+	proj := q.expectedStage(it)
+	q.outcomes[it].toStage = proj
+	q.inFlight++
+	q.sending[it] = true
+	env, client, gen := q.env, q.env.Client, q.env.Store.Generation()
+	op := q.pendingOp(it, time.Now())
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		var stage int
+		var apply func()
+		var err error
+		if op.Kind == "review" {
+			var res *api.ReviewResult
+			res, err = client.CreateReview(ctx, api.ReviewInput{
+				AssignmentID:            op.AssignmentID,
+				IncorrectMeaningAnswers: op.IncorrectMeaning,
+				IncorrectReadingAnswers: op.IncorrectReading,
+				CreatedAt:               &op.CreatedAt,
+			})
+			if err == nil {
+				stage, apply = res.Data.EndingSRSStage, func() { env.Store.ApplyReviewResult(res) }
+			}
+		} else {
+			var res *api.Resource[api.Assignment]
+			res, err = client.StartAssignment(ctx, op.AssignmentID, &op.CreatedAt)
+			if err == nil {
+				stage, apply = res.Data.SRSStage, func() { env.Store.PutAssignment(*res) }
+			}
+		}
+		if err != nil {
+			env.Log.Printf("submitting %s for assignment %d: %v", op.Kind, op.AssignmentID, err)
+		}
+		switch {
+		case env.Store.Generation() != gen:
+			// Signed out meanwhile: the result belongs to another account.
+			return submitResultMsg{item: it, toStage: proj}
+		case err == nil:
+			apply()
+			_ = env.Store.SaveProgress()
+			return submitResultMsg{item: it, toStage: stage}
+		case isTransient(err) || lacksAccess(err):
+			env.Store.Enqueue(op)
+			return submitResultMsg{item: it, toStage: proj, queued: true, err: err}
+		}
+		return submitResultMsg{item: it, toStage: it.SRSStage, err: err}
+	}
+}
+
+// lacksAccess reports whether the token, not the answer, was refused. The
+// answer is still good once the token is replaced.
+func lacksAccess(err error) bool {
+	return errors.Is(err, api.ErrForbidden) || errors.Is(err, api.ErrUnauthorized)
 }
 
 func isTransient(err error) bool {
@@ -601,13 +637,11 @@ func (q *quizScreen) confirmExit() tea.Cmd {
 }
 
 func (q *quizScreen) finish() tea.Cmd {
-	if send := q.flush(); send != nil {
-		q.finishing = true
-		return send
-	}
+	send := q.flush()
 	if q.inFlight > 0 {
 		q.finishing = true
-		return nil
+		q.item = nil // shows "Saving your answers…"
+		return send
 	}
 	var outs []*outcome
 	for _, it := range q.order {
@@ -619,11 +653,12 @@ func (q *quizScreen) finish() tea.Cmd {
 		return tea.Batch(pop, changed)
 	}
 	sum := newSummary(q.env, q.mode, outs, time.Since(q.started), q.next)
-	return func() tea.Msg { return replaceMsg{sum} }
+	return func() tea.Msg { return replaceMsg{screen: sum, from: q} }
 }
 
 // saveSynonyms creates or updates the study material for a subject.
 func saveSynonyms(env *Env, subjectID int, synonyms []string, added string) tea.Cmd {
+	client := env.Client
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -633,9 +668,9 @@ func saveSynonyms(env *Env, subjectID int, synonyms []string, added string) tea.
 		var res *api.Resource[api.StudyMaterial]
 		var err error
 		if m := env.Store.StudyMaterial(subjectID); m != nil {
-			res, err = env.Client.UpdateStudyMaterial(ctx, m.ID, api.StudyMaterialInput{MeaningSynonyms: synonyms})
+			res, err = client.UpdateStudyMaterial(ctx, m.ID, api.StudyMaterialInput{MeaningSynonyms: synonyms})
 		} else {
-			res, err = env.Client.CreateStudyMaterial(ctx, api.StudyMaterialInput{SubjectID: subjectID, MeaningSynonyms: synonyms})
+			res, err = client.CreateStudyMaterial(ctx, api.StudyMaterialInput{SubjectID: subjectID, MeaningSynonyms: synonyms})
 		}
 		if err == nil {
 			env.Store.PutStudyMaterial(*res)
@@ -687,7 +722,7 @@ func (q *quizScreen) View() string {
 	if q.showInfo {
 		cardH = 5
 	}
-	block, _ := q.env.bigGlyph(sub, w-4, cardH, false)
+	block := q.env.bigGlyph(sub, w-4, cardH, false)
 	if q.env.Settings.ShowSRSIndicator && q.mode == modeReview {
 		tag := lipgloss.NewStyle().Foreground(cOnColor).Background(typeColor(sub.Object)).Render(stageName(q.item.SRSStage) + " ")
 		block = overlay(block, tag, w-4-lipgloss.Width(tag), 0)

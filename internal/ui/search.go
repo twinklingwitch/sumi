@@ -22,7 +22,6 @@ type searchScreen struct {
 	cursor  int
 	offset  int
 	filter  string // human-readable active filters
-	srs     string
 }
 
 func newSearch(env *Env) *searchScreen {
@@ -89,6 +88,7 @@ func parseQuery(q string) (text string, f store.SearchFilter, srs string, desc [
 			if f.Types == nil {
 				f.Types = map[string]bool{}
 			}
+			known := true
 			for _, t := range strings.Split(v, ",") {
 				switch strings.ToLower(t) {
 				case "r", "rad", "radical", "radicals":
@@ -97,17 +97,36 @@ func parseQuery(q string) (text string, f store.SearchFilter, srs string, desc [
 					f.Types[api.ObjectKanji] = true
 				case "v", "voc", "vocab", "vocabulary":
 					f.Types[api.ObjectVocabulary] = true
+				default:
+					known = false
 				}
 			}
-			desc = append(desc, "type "+v)
+			desc = append(desc, filterLabel("type", v, known))
 		case "srs", "is":
-			srs = strings.ToLower(v)
-			desc = append(desc, "srs "+v)
+			known := srsNames[strings.ToLower(v)]
+			if known {
+				srs = strings.ToLower(v)
+			}
+			desc = append(desc, filterLabel("srs", v, known))
 		default:
 			words = append(words, tok)
 		}
 	}
 	return strings.Join(words, " "), f, srs, desc
+}
+
+// filterLabel describes a filter, or says that its value means nothing.
+func filterLabel(kind, v string, known bool) string {
+	if !known {
+		return fmt.Sprintf("unknown %s “%s”", kind, v)
+	}
+	return kind + " " + v
+}
+
+// srsNames are the values srsMatches understands.
+var srsNames = map[string]bool{
+	"locked": true, "lesson": true, "lessons": true, "apprentice": true, "app": true, "guru": true, "master": true,
+	"enlightened": true, "enl": true, "burned": true, "burn": true, "passed": true,
 }
 
 func srsMatches(want string, a *store.Assignment) bool {
@@ -163,23 +182,34 @@ func (s *searchScreen) run() {
 func (s *searchScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 	switch msg := msg.(type) {
 	case dataChangedMsg:
+		// A background sync mustn't move the selection.
+		id, offset := 0, s.offset
+		if s.cursor < len(s.results) {
+			id = s.results[s.cursor].Subject.ID
+		}
 		s.run()
+		for i, r := range s.results {
+			if r.Subject.ID == id {
+				s.cursor, s.offset = i, offset
+				break
+			}
+		}
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "up", "ctrl+p":
 			s.cursor = max(0, s.cursor-1)
 			return s, nil
 		case "down", "ctrl+n":
-			s.cursor = min(len(s.results)-1, s.cursor+1)
+			s.cursor = max(0, min(len(s.results)-1, s.cursor+1))
 			return s, nil
 		case "pgdown":
-			s.cursor = min(len(s.results)-1, s.cursor+10)
+			s.cursor = max(0, min(len(s.results)-1, s.cursor+10))
 			return s, nil
 		case "pgup":
 			s.cursor = max(0, s.cursor-10)
 			return s, nil
 		case "enter":
-			if s.cursor < len(s.results) {
+			if s.cursor >= 0 && s.cursor < len(s.results) {
 				return s, openSubject(s.results[s.cursor].Subject.ID)
 			}
 			return s, nil
@@ -203,7 +233,7 @@ func (s *searchScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			case "ctrl+u":
 				s.cursor = max(0, s.cursor-s.h/2)
 			case "j":
-				s.cursor = min(len(s.results)-1, s.cursor+1)
+				s.cursor = max(0, min(len(s.results)-1, s.cursor+1))
 			case "k":
 				s.cursor = max(0, s.cursor-1)
 			}

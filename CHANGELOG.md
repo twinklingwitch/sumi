@@ -13,6 +13,28 @@
   Answers held this way are queued for the next sync if Sumi exits. Turn it off with `allow_undo`.
 - Review and recent-mistake lists keep a stable order instead of reshuffling on every redraw.
 
+Fixes:
+
+- Answers are no longer lost when you leave a session through the palette, when the terminal is
+  closed, when they are queued during a sync, or when the API token lacks write permission.
+- A review that reached WaniKani just before the connection dropped is no longer sent twice.
+- A damaged cache file is set aside and downloaded again instead of stopping Sumi or hiding items,
+  and an unreadable `config.json` is kept as `config.json.bak` instead of being overwritten.
+- Signing out during a sync, or signing in with a different account, no longer mixes their data.
+- Starting a second session while one is open is refused.
+- While offline, background syncs wait for the usual interval instead of retrying every 30 seconds.
+- Settings scroll on small terminals, and theme changes from `:set` or the editor apply at once.
+- Editing the middle of a reading no longer moves the cursor to the end.
+- Typing the reading in romaji when the meaning is asked for gives another try, and typo tolerance
+  is judged against each meaning separately.
+- Search understands romaji such as `onna`, keeps the selection during a sync, and names unknown
+  filter values.
+- Radical images that failed to load are retried.
+- Simple mode: `Q` in a lesson goes to the quiz, `p` on an item plays its audio, and completing
+  after a space no longer crashes.
+- The status spinner only animates while syncing. The log is rotated at 1 MiB. `--version` works, and bad flags are
+  reported once.
+
 ## 1.0.0
 
 First release.

@@ -179,6 +179,16 @@ func SaveSettings(p Paths, s Settings) error {
 	if err != nil {
 		return err
 	}
+	// A file with a typo in it was ignored on load. Keep it rather than
+	// replacing hand-written settings with defaults.
+	if old, err := os.ReadFile(p.settingsFile()); err == nil {
+		var prev Settings
+		if json.Unmarshal(old, &prev) != nil {
+			if err := WriteFileAtomic(p.settingsFile()+".bak", old, 0o600); err != nil {
+				return err
+			}
+		}
+	}
 	return WriteFileAtomic(p.settingsFile(), append(data, '\n'), 0o600)
 }
 
@@ -186,16 +196,29 @@ func SaveSettings(p Paths, s Settings) error {
 type TokenSource string
 
 const (
-	TokenFromEnv  TokenSource = "environment (WANIKANI_API_TOKEN)"
 	TokenFromFile TokenSource = "credentials file"
 	TokenNone     TokenSource = "none"
 )
 
+var tokenEnvs = []string{"WANIKANI_API_TOKEN", "SUMI_TOKEN"}
+
+func envSource(name string) TokenSource { return TokenSource("environment (" + name + ")") }
+
+// EnvVar names the environment variable the token came from, if any.
+func (t TokenSource) EnvVar() string {
+	for _, name := range tokenEnvs {
+		if t == envSource(name) {
+			return name
+		}
+	}
+	return ""
+}
+
 // LoadToken returns the API token from the environment or credentials file.
 func LoadToken(p Paths) (string, TokenSource, error) {
-	for _, env := range []string{"WANIKANI_API_TOKEN", "SUMI_TOKEN"} {
+	for _, env := range tokenEnvs {
 		if t := strings.TrimSpace(os.Getenv(env)); t != "" {
-			return t, TokenFromEnv, nil
+			return t, envSource(env), nil
 		}
 	}
 	data, err := os.ReadFile(p.credentialFile())

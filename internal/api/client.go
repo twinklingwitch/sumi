@@ -139,6 +139,14 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 			return nil
 		}
 		lastErr = err
+		// A write that failed in transit may still have been applied (a
+		// review recorded, then the connection dropped). Retrying would be
+		// rejected and misreported, so only retry one the server explicitly
+		// refused to process. Callers queue the rest for the next sync,
+		// where a duplicate is rejected and dropped harmlessly.
+		if method != http.MethodGet && !isRateLimited(err) {
+			return err
+		}
 		if !retry {
 			return err
 		}
@@ -201,6 +209,11 @@ func (c *Client) once(ctx context.Context, method, path string, payload []byte, 
 		return false, fmt.Errorf("decoding %s: %w", req.URL.Path, err)
 	}
 	return false, nil
+}
+
+func isRateLimited(err error) bool {
+	var apiErr *Error
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests
 }
 
 // Query builds query strings for collection endpoints.

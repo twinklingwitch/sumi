@@ -76,3 +76,28 @@ func TestTolerance(t *testing.T) {
 		t.Fatal("transposition should count as one edit")
 	}
 }
+
+func TestReadingTypedForMeaning(t *testing.T) {
+	if r := CheckMeaning(kanjiPerson, nil, "jin"); r.Verdict != Retry {
+		t.Errorf("romaji reading: got %v, want Retry", r.Verdict)
+	}
+	// A meaning that happens to look like a reading still counts.
+	if r := CheckMeaning(kanjiPerson, []string{"jin"}, "jin"); r.Verdict != Correct {
+		t.Errorf("synonym: got %v, want Correct", r.Verdict)
+	}
+}
+
+// The nearest meaning may be too short to allow a typo while another, longer
+// one does.
+func TestToleranceIsPerMeaning(t *testing.T) {
+	s := &api.Subject{Characters: str("木"), Meanings: []api.Meaning{
+		{Meaning: "cat", Primary: true, AcceptedAnswer: true},
+		{Meaning: "carrots", AcceptedAnswer: true},
+	}}
+	if r := CheckMeaning(s, nil, "carots"); r.Verdict != Close {
+		t.Errorf("got %v, want Close", r.Verdict)
+	}
+	if r := CheckMeaning(s, nil, "car"); r.Verdict != Incorrect {
+		t.Errorf("got %v, want Incorrect", r.Verdict)
+	}
+}

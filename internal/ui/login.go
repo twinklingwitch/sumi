@@ -31,19 +31,18 @@ func logo() string {
 // ── Login ────────────────────────────────────────────────────────────────
 
 type loginScreen struct {
-	env     *Env
-	w, h    int
-	input   textinput.Model
-	spin    spinner.Model
-	busy    bool
-	err     string
-	welcome string
+	env   *Env
+	w, h  int
+	input textinput.Model
+	spin  spinner.Model
+	busy  bool
+	err   string
 }
 
 type loginResultMsg struct {
-	user  *api.User
-	token string
-	err   error
+	client *api.Client
+	token  string
+	err    error
 }
 
 func newLogin(env *Env) *loginScreen {
@@ -97,6 +96,8 @@ func (l *loginScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 				return l, nil
 			}
 		}
+		l.env.Client = msg.client
+		l.env.assetsClient(msg.client)
 		l.env.TokenSrc = config.TokenFromFile
 		return l, func() tea.Msg { return loggedInMsg{} }
 	case tea.KeyMsg:
@@ -119,16 +120,11 @@ func (l *loginScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 			l.err = ""
 			l.busy = true
 			client := l.env.NewClient(tok)
-			l.env.Client = client
-			l.env.assetsClient(client)
 			return l, tea.Batch(l.spin.Tick, func() tea.Msg {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				u, err := client.User(ctx)
-				if err != nil {
-					return loginResultMsg{err: err}
-				}
-				return loginResultMsg{user: &u.Data, token: tok}
+				_, err := client.User(ctx)
+				return loginResultMsg{client: client, token: tok, err: err}
 			})
 		}
 	}

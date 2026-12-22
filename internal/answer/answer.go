@@ -158,15 +158,25 @@ func CheckMeaning(s *api.Subject, synonyms []string, input string) Result {
 		}
 	}
 	// Typo tolerance against accepted answers only.
+	// Each has its own tolerance: a short meaning may be nearer yet too short
+	// to allow a typo, while a longer one is still within reach.
 	best, bestDist := "", 1<<30
 	for _, a := range accepted {
 		na := NormalizeMeaning(a)
-		if dd := Distance(ans, na); dd < bestDist {
+		if dd := Distance(ans, na); dd < bestDist && dd <= Tolerance(len([]rune(na))) {
 			best, bestDist = a, dd
 		}
 	}
-	if best != "" && bestDist <= Tolerance(len([]rune(NormalizeMeaning(best)))) {
+	if best != "" {
 		return Result{Verdict: Close, Expected: best, Message: "Close enough — check the spelling: " + best}
+	}
+	// The reading typed in romaji is a mix-up, not a wrong meaning.
+	for _, k := range kana.FromRomaji(strings.ToLower(raw)) {
+		for _, r := range s.Readings {
+			if r.AcceptedAnswer && kana.Normalize(r.Reading) == k {
+				return Result{Verdict: Retry, Expected: expected, Message: "That's the reading — we want the meaning."}
+			}
+		}
 	}
 	return Result{Verdict: Incorrect, Expected: expected}
 }

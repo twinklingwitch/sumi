@@ -3,6 +3,7 @@ package ui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -59,6 +60,7 @@ func TestSimpleMode(t *testing.T) {
 			q.input.SetValue(correctAnswer(q.item, q.q))
 			h.key("enter", "enter")
 		}
+		h.waitFor(h.topIs(&summaryScreen{}), 10*time.Second)
 		if _, ok := h.app.top().(*summaryScreen); !ok {
 			t.Fatalf("expected summary, got %T", h.app.top())
 		}
@@ -128,5 +130,35 @@ func TestSimpleMode(t *testing.T) {
 		if _, ok := cmd().(tea.QuitMsg); !ok {
 			t.Fatal("q on the dashboard should quit")
 		}
+	})
+
+	t.Run("Q in a lesson goes to the quiz", func(t *testing.T) {
+		h, done := newHarness(t, 100, 30)
+		defer done()
+		h.key("l")
+		l, ok := h.app.top().(*lessonScreen)
+		if !ok {
+			t.Fatalf("top = %T", h.app.top())
+		}
+		h.key("Q")
+		if !l.ready {
+			t.Fatal("Q should skip to the quiz, as the hint bar says")
+		}
+	})
+
+	t.Run("p on an item plays audio", func(t *testing.T) {
+		h, done := newHarness(t, 100, 30)
+		defer done()
+		h.send(openSubjectMsg{id: 104})
+		h.key("p")
+		if _, ok := h.app.top().(*detailScreen); !ok {
+			t.Fatalf("p should stay on the item page, got %T", h.app.top())
+		}
+	})
+
+	t.Run("completion after a space", func(t *testing.T) {
+		h, done := newHarness(t, 100, 30)
+		defer done()
+		h.key(":", " ", "tab")
 	})
 }

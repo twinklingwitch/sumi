@@ -18,7 +18,6 @@ type summaryScreen struct {
 	elapsed  time.Duration
 	next     func() Screen
 	cursor   int
-	scroll   int
 }
 
 func newSummary(env *Env, mode quizMode, outs []*outcome, elapsed time.Duration, next func() Screen) *summaryScreen {
@@ -61,16 +60,16 @@ func (s *summaryScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 		case "n":
 			if s.next != nil {
 				if ns := s.next(); ns != nil {
-					return s, func() tea.Msg { return replaceMsg{ns} }
+					return s, func() tea.Msg { return replaceMsg{screen: ns} }
 				}
 			}
 			if s.mode == modeReview {
 				if ns := newReviewSession(s.env); ns != nil {
-					return s, func() tea.Msg { return replaceMsg{ns} }
+					return s, func() tea.Msg { return replaceMsg{screen: ns} }
 				}
 			}
 		case "right", "l", "tab", "j", "down":
-			s.cursor = min(s.cursor+1, len(s.outcomes)-1)
+			s.cursor = max(0, min(s.cursor+1, len(s.outcomes)-1))
 		case "left", "h", "shift+tab", "k", "up":
 			s.cursor = max(s.cursor-1, 0)
 		case "o":

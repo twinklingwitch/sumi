@@ -3,6 +3,7 @@
 package kana
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -136,6 +137,22 @@ func ToHiragana(s string, final bool) string {
 	return out.String()
 }
 
+// FromRomaji lists the kana a complete romaji (or kana) string can spell, or
+// nil if it isn't Japanese. Typing "nn" makes ん in an IME, but in ordinary
+// romaji "onna" is おんな and not おんあ, so both readings are returned.
+func FromRomaji(s string) []string {
+	var out []string
+	for _, v := range []string{s, geminateN.ReplaceAllString(s, "んn$1")} {
+		k := ToHiragana(v, true)
+		if IsKanaString(k) && (len(out) == 0 || out[0] != k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+var geminateN = regexp.MustCompile(`(?i)nn([aiueoy])`)
+
 // KatakanaToHiragana folds katakana into hiragana. The prolonged sound
 // mark and other characters are preserved.
 func KatakanaToHiragana(s string) string {
@@ -165,7 +182,7 @@ func IsKanaString(s string) bool {
 	return true
 }
 
-// HasKana reports whether s contains any kana or CJK characters.
+// HasJapanese reports whether s contains any kana or CJK characters.
 func HasJapanese(s string) bool {
 	for _, r := range s {
 		if IsKana(r) || unicode.Is(unicode.Han, r) {

@@ -228,7 +228,7 @@ func (d *dashboardScreen) View() string {
 	barW := max(1, (leftW-2)/24-1)
 	labels := make([]string, 24)
 	for i := range labels {
-		labels[i] = now.Truncate(time.Hour).Add(time.Duration(i) * time.Hour).Format("15h")
+		labels[i] = store.HourStart(now).Add(time.Duration(i) * time.Hour).Format("15h")
 	}
 	labels[0] = "now"
 	total24 := 0
@@ -287,6 +287,8 @@ func (d *dashboardScreen) View() string {
 	remaining := max(0, ls.kanjiNeeded-ls.kanjiPassed)
 	if remaining == 0 && ls.kanjiTotal > 0 {
 		lvl += sSuccess.Render("✓ Level-up requirement met")
+	} else if u.Level >= 60 {
+		lvl += sMuted.Render(fmt.Sprintf("Guru %s more to finish the last level", plural(remaining, "kanji")))
 	} else {
 		lvl += sMuted.Render(fmt.Sprintf("Guru %s more to reach level %d", plural(remaining, "kanji"), u.Level+1))
 	}

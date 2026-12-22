@@ -118,7 +118,7 @@ func (l *levelsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 				l.load()
 			}
 		case "right":
-			l.cursor = min(len(l.items)-1, l.cursor+1)
+			l.cursor = max(0, min(len(l.items)-1, l.cursor+1))
 		case "left":
 			l.cursor = max(0, l.cursor-1)
 		case "down", "j", "up", "k":
@@ -151,7 +151,7 @@ func (l *levelsScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 				l.cursor = best
 			}
 		case "enter":
-			if l.cursor < len(l.items) {
+			if l.cursor >= 0 && l.cursor < len(l.items) {
 				return l, openSubject(l.items[l.cursor].Subject.ID)
 			}
 		}

@@ -124,7 +124,7 @@ func (d *detailScreen) beginEdit(m editMode, value, placeholder string) tea.Cmd 
 }
 
 func (d *detailScreen) saveNote(meaning bool, text string) tea.Cmd {
-	env, id := d.env, d.id
+	env, client, id := d.env, d.env.Client, d.id
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -142,11 +142,11 @@ func (d *detailScreen) saveNote(meaning bool, text string) tea.Cmd {
 			if in.MeaningSynonyms == nil {
 				in.MeaningSynonyms = []string{}
 			}
-			res, err = env.Client.UpdateStudyMaterial(ctx, m.ID, in)
+			res, err = client.UpdateStudyMaterial(ctx, m.ID, in)
 		} else {
 			in.SubjectID = id
 			in.MeaningSynonyms = []string{}
-			res, err = env.Client.CreateStudyMaterial(ctx, in)
+			res, err = client.CreateStudyMaterial(ctx, in)
 		}
 		if err == nil {
 			env.Store.PutStudyMaterial(*res)
@@ -300,7 +300,7 @@ func (d *detailScreen) View() string {
 	if lipgloss.Width(s.Glyph()) > 8 {
 		glyphW = min(w/2, lipgloss.Width(s.Glyph())*2+8)
 	}
-	block, _ := d.env.bigGlyph(s, glyphW, 5, true)
+	block := d.env.bigGlyph(s, glyphW, 5, true)
 	info := []string{
 		lipgloss.NewStyle().Foreground(cText).Bold(true).Render(s.PrimaryMeaning()),
 	}

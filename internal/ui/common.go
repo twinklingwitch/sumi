@@ -32,7 +32,9 @@ type Env struct {
 
 func (e *Env) assetsClient(c *api.Client) {
 	if e.assets != nil {
+		e.assets.mu.Lock()
 		e.assets.client = c
+		e.assets.mu.Unlock()
 	}
 }
 
@@ -92,7 +94,11 @@ type pushMsg struct{ screen Screen }
 
 type popMsg struct{}
 
-type replaceMsg struct{ screen Screen }
+// replaceMsg swaps the top screen, or the one running the quiz from.
+type replaceMsg struct {
+	screen Screen
+	from   *quizScreen
+}
 
 type dataChangedMsg struct{}
 
@@ -197,8 +203,9 @@ func joinWrapped(items []string, width int, sep string) string {
 }
 
 // bigGlyph renders the main subject block for reviews and lessons. When
-// reveal is false an image-only radical never falls back to its name.
-func (e *Env) bigGlyph(s *store.Subject, width, height int, reveal bool) (string, tea.Cmd) {
+// reveal is false an image-only radical never falls back to its name. Images
+// are loaded by the screens' commands, not here: drawing must not start work.
+func (e *Env) bigGlyph(s *store.Subject, width, height int, reveal bool) string {
 	bg := typeColor(s.Object)
 	box := lipgloss.NewStyle().Background(bg).Foreground(cOnColor).Width(width).Height(height).
 		Align(lipgloss.Center, lipgloss.Center).Bold(true)
@@ -208,7 +215,7 @@ func (e *Env) bigGlyph(s *store.Subject, width, height int, reveal bool) (string
 		if lipgloss.Width(g) <= 12 {
 			spaced = strings.Join(strings.Split(g, ""), " ")
 		}
-		return box.Render(spaced), nil
+		return box.Render(spaced)
 	}
 	// Image-only radical.
 	if ci, ok := pickImage(s.CharacterImages); ok && e.Settings.RenderRadicalArt && e.assets != nil {
@@ -216,14 +223,14 @@ func (e *Env) bigGlyph(s *store.Subject, width, height int, reveal bool) (string
 			rows := max(4, min(height-1, 10))
 			cols := rows * 2
 			art := renderImage(img, cols, rows, cOnColor, bg)
-			return box.Render(art), nil
+			return box.Render(art)
 		}
 		if !e.assets.Failed(ci.URL) {
-			return box.Render(sFaint.Background(bg).Render("loading…")), e.assets.Load(ci)
+			return box.Render(sFaint.Background(bg).Render("loading…"))
 		}
 	}
 	if !reveal {
-		return box.Render("〔 image unavailable 〕"), nil
+		return box.Render("〔 image unavailable 〕")
 	}
-	return box.Render("〔 " + s.Slug + " 〕"), nil
+	return box.Render("〔 " + s.Slug + " 〕")
 }

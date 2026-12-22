@@ -201,6 +201,9 @@ func hintLabel(desc string) string {
 }
 
 func (a *App) simpleHints() string {
+	if a.cmdline != nil && a.cmdHint != "" {
+		return pBar2(" "+truncate(a.cmdHint, a.w-2), a.w)
+	}
 	s := a.top()
 	var parts []string
 	if !s.FullScreen() && a.loggedIn() {
@@ -296,14 +299,18 @@ func (a *App) simpleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return a, pop
 		case "ctrl+r":
-			return a, a.startSync(false)
+			return a, func() tea.Msg { return requestSyncMsg{} }
 		case "Q":
-			return a, a.quit()
+			// In a lesson, Q skips to the quiz.
+			if l, ok := s.(*lessonScreen); !ok || l.quiz != nil {
+				return a, a.quit()
+			}
 		case "ctrl+l":
 			return a, tea.ClearScreen
 		}
 		if !s.FullScreen() {
 			_, onSearch := s.(*searchScreen)
+			_, onItem := s.(*detailScreen)
 			switch {
 			case k == "q" || k == "esc" && len(a.stack) > 1:
 				if len(a.stack) > 1 {
@@ -319,7 +326,7 @@ func (a *App) simpleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, startReviews(a.env)
 			case k == "l":
 				return a, startLessons(a.env)
-			case k == "p":
+			case k == "p" && !onItem:
 				return a, startPractice(a.env, practiceMistakes)
 			case k == "v":
 				return a, nav(PageLevels)
@@ -372,6 +379,7 @@ func (a *App) openCmdline(initial string) {
 }
 
 func (a *App) cmdKey(msg tea.KeyMsg) tea.Cmd {
+	a.cmdHint = ""
 	switch msg.String() {
 	case "esc", "ctrl+c":
 		a.cmdline = nil
@@ -436,7 +444,7 @@ func (a *App) complete() {
 		if len(cands) == 1 {
 			a.cmdline.SetValue(cands[0] + " ")
 		}
-	case fields[0] == "set" || fields[0] == "practice":
+	case len(fields) > 0 && (fields[0] == "set" || fields[0] == "practice"):
 		if len(fields) == 2 && !strings.HasSuffix(v, " ") {
 			prefix = fields[1]
 		}
@@ -464,7 +472,7 @@ func (a *App) complete() {
 			base := strings.TrimSuffix(v, prefix)
 			a.cmdline.SetValue(base + common)
 		}
-		a.toasts = append(a.toasts, toastEntry{toastMsg: toastMsg{text: strings.Join(cands, "  ")}, until: time.Now().Add(4 * time.Second)})
+		a.cmdHint = strings.Join(cands, "  ")
 	}
 	a.cmdline.CursorEnd()
 }
@@ -552,9 +560,7 @@ func (a *App) runCommand(line string) tea.Cmd {
 	case "version":
 		return toast("sumi "+strings.TrimPrefix(env.Version, "v"), toastInfo)
 	case "logout":
-		return func() tea.Msg {
-			return confirmMsg{title: "Sign out?", body: "The token and local cache will be removed.", yes: func() tea.Msg { return logoutMsg{} }, danger: true}
-		}
+		return confirmSignOut(env)
 	}
 	return nil
 }
@@ -654,6 +660,7 @@ func (a *App) saveSettings(msg string) tea.Cmd {
 	if before != *a.env.Settings {
 		msg += " (invalid value, reset to default)"
 	}
+	ApplyTheme(a.env.Settings.Theme)
 	if err := config.SaveSettings(a.env.Paths, *a.env.Settings); err != nil {
 		return toast("Couldn't save settings: "+err.Error(), toastError)
 	}

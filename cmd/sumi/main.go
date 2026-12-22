@@ -12,7 +12,9 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -30,9 +32,52 @@ import (
 
 // Set at build time with -ldflags "-X main.version=…".
 var (
-	version = "1.0.0"
-	commit  = "dev"
+	version = ""
+	commit  = ""
 )
+
+// initVersion fills in version information for builds made without the
+// Makefile's -ldflags (for example `go install …@latest`).
+func initVersion() {
+	bi, ok := debug.ReadBuildInfo()
+	if version == "" {
+		version = "dev"
+		if ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			version = shortVersion(bi.Main.Version)
+		}
+	}
+	if commit == "" && ok {
+		for _, st := range bi.Settings {
+			if st.Key == "vcs.revision" && len(st.Value) >= 7 {
+				commit = st.Value[:7]
+			}
+		}
+	}
+	if commit == "" {
+		commit = "unknown"
+	}
+}
+
+// shortVersion shows a pseudo-version, such as
+// v0.0.0-20261217005050-6708aee6f0e1+dirty, as dev+6708aee.
+func shortVersion(v string) string {
+	base, _, _ := strings.Cut(v, "+")
+	if parts := strings.Split(base, "-"); len(parts) >= 3 && len(parts[len(parts)-1]) == 12 {
+		return "dev+" + parts[len(parts)-1][:7]
+	}
+	return v
+}
+
+// reportedError has already been shown to the user.
+type reportedError struct{ error }
+
+// flagErr converts an error from FlagSet.Parse, which prints its own.
+func flagErr(err error) error {
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	return reportedError{err}
+}
 
 const usage = `Sumi — a WaniKani client for the terminal
 
@@ -64,8 +109,11 @@ Unofficial client. Not affiliated with Tofugu LLC or WaniKani.
 `
 
 func main() {
+	initVersion()
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "sumi: "+err.Error())
+		if !errors.As(err, new(reportedError)) {
+			fmt.Fprintln(os.Stderr, "sumi: "+err.Error())
+		}
 		os.Exit(1)
 	}
 }
@@ -74,8 +122,13 @@ func userAgent() string { return "sumi/" + version + " (+terminal client)" }
 
 func run(args []string) error {
 	cmd := ""
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		cmd, args = args[0], args[1:]
+	if len(args) > 0 {
+		switch a := args[0]; {
+		case a == "--version" || a == "-version":
+			cmd = "version"
+		case !strings.HasPrefix(a, "-"):
+			cmd, args = a, args[1:]
+		}
 	}
 	switch cmd {
 	case "", "tui", "open":
@@ -90,7 +143,7 @@ func run(args []string) error {
 		return runStatus(args)
 	case "doctor":
 		return runDoctor(args)
-	case "version", "--version":
+	case "version":
 		fmt.Printf("sumi %s (%s)\n", version, commit)
 		return nil
 	case "help":
@@ -120,6 +173,9 @@ func newFlags(name string) *flag.FlagSet {
 	}
 	return fs
 }
+
+// maxLogSize is when the log is moved to sumi.log.old.
+const maxLogSize = 1 << 20
 
 type runtimeEnv struct {
 	paths    config.Paths
@@ -168,6 +224,9 @@ func setup(isDemo bool) (*runtimeEnv, error) {
 			return nil, err
 		}
 	}
+	if fi, err := os.Stat(re.paths.LogFile()); err == nil && fi.Size() > maxLogSize {
+		_ = os.Rename(re.paths.LogFile(), re.paths.LogFile()+".old")
+	}
 	lf, err := os.OpenFile(re.paths.LogFile(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		re.logger = log.New(io.Discard, "", 0)
@@ -177,11 +236,13 @@ func setup(isDemo bool) (*runtimeEnv, error) {
 	}
 	re.store, err = store.Open(re.paths.DataDir())
 	if err != nil {
-		re.logger.Printf("cache unreadable, starting fresh: %v", err)
-		_ = os.RemoveAll(re.paths.DataDir())
-		if re.store, err = store.Open(re.paths.DataDir()); err != nil {
-			return nil, err
-		}
+		// Never delete it here: it may hold answers not yet delivered.
+		re.close()
+		return nil, err
+	}
+	if msg := re.store.Recovered(); msg != "" {
+		re.logger.Print(msg)
+		fmt.Fprintln(os.Stderr, "warning:", msg)
 	}
 	return re, nil
 }
@@ -209,10 +270,7 @@ func runTUI(args []string) error {
 	simple := fs.Bool("simple", false, "plain, Unix-style interface (also: \"simple\": true in config.json)")
 	noColor := fs.Bool("no-color", false, "disable colours (also honours NO_COLOR)")
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
+		return flagErr(err)
 	}
 	if !term.IsTerminal(os.Stdout.Fd()) {
 		return errors.New("the interactive app needs a terminal; try `sumi status` for scripts")
@@ -250,9 +308,20 @@ func runTUI(args []string) error {
 	if re.token != "" {
 		env.Client = re.client(re.token)
 	}
-	p := tea.NewProgram(ui.NewApp(env), tea.WithAltScreen())
+	app := ui.NewApp(env)
+	p := tea.NewProgram(app, tea.WithAltScreen())
+	// Closing the terminal window sends SIGHUP, which would otherwise kill
+	// the process before the last answer is saved.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	go func() {
+		for range hup {
+			p.Quit()
+		}
+	}()
 	_, err = p.Run()
-	_ = re.store.SaveProgress()
+	app.Shutdown()
 	return err
 }
 
@@ -260,7 +329,7 @@ func runLogin(args []string) error {
 	fs := newFlags("login")
 	tokenFlag := fs.String("token", "", "token to store (otherwise read from the terminal or stdin)")
 	if err := fs.Parse(args); err != nil {
-		return nil
+		return flagErr(err)
 	}
 	re, err := setup(false)
 	if err != nil {
@@ -298,6 +367,12 @@ func runLogin(args []string) error {
 	if err := config.SaveToken(re.paths, tok); err != nil {
 		return err
 	}
+	if n := re.store.SetUser(u.Data); n > 0 {
+		fmt.Fprintf(os.Stderr, "warning: discarded %d undelivered answers that belonged to another account\n", n)
+	}
+	if err := re.store.Save(); err != nil {
+		return err
+	}
 	fmt.Printf("✓ Signed in as %s (level %d). Token saved to %s\n", u.Data.Username, u.Data.Level, re.paths.CredentialFile())
 	fmt.Println("  Run `sumi` to open the app.")
 	return nil
@@ -307,14 +382,14 @@ func runLogout(args []string) error {
 	fs := newFlags("logout")
 	keep := fs.Bool("keep-cache", false, "keep downloaded data")
 	if err := fs.Parse(args); err != nil {
-		return nil
+		return flagErr(err)
 	}
 	re, err := setup(false)
 	if err != nil {
 		return err
 	}
 	defer re.close()
-	if n := len(re.store.Pending()); n > 0 {
+	if n := len(re.store.Pending()); n > 0 && !*keep {
 		fmt.Fprintf(os.Stderr, "warning: %d queued answers have not been delivered and will be discarded\n", n)
 	}
 	if err := config.DeleteToken(re.paths); err != nil {
@@ -326,8 +401,8 @@ func runLogout(args []string) error {
 		}
 	}
 	fmt.Println("✓ Signed out.")
-	if re.tokenSrc == config.TokenFromEnv {
-		fmt.Println("  Note: WANIKANI_API_TOKEN is still set in your environment.")
+	if v := re.tokenSrc.EnvVar(); v != "" {
+		fmt.Printf("  Note: %s is still set in your environment.\n", v)
 	}
 	return nil
 }
@@ -337,7 +412,7 @@ func runSync(args []string) error {
 	full := fs.Bool("full", false, "discard cursors and re-download everything")
 	quiet := fs.Bool("quiet", false, "only print errors")
 	if err := fs.Parse(args); err != nil {
-		return nil
+		return flagErr(err)
 	}
 	re, err := setup(false)
 	if err != nil {
@@ -347,7 +422,7 @@ func runSync(args []string) error {
 	if re.token == "" {
 		return errors.New("not signed in; run `sumi login` first")
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	tty := term.IsTerminal(os.Stderr.Fd()) && !*quiet
 	rep, err := re.store.Sync(ctx, re.client(re.token), *full, func(p store.Progress) {
@@ -362,6 +437,15 @@ func runSync(args []string) error {
 	})
 	if tty {
 		fmt.Fprint(os.Stderr, "\r\x1b[2K")
+	}
+	for _, r := range rep.Reasons {
+		re.logger.Print("queued answer ", r)
+	}
+	if rep.Dropped > 0 {
+		fmt.Fprintf(os.Stderr, "warning: %d queued answers were declined and dropped; see %s\n", rep.Dropped, re.paths.LogFile())
+	}
+	if rep.Blocked > 0 {
+		fmt.Fprintf(os.Stderr, "warning: %d queued answers can't be sent: the token lacks permission (reviews:create, assignments:start)\n", rep.Blocked)
 	}
 	if err != nil {
 		return err
@@ -387,7 +471,7 @@ func runStatus(args []string) error {
 	format := fs.String("format", "", "custom format, e.g. '{lessons}L {reviews}R'. Fields: lessons reviews level next next24h pending user")
 	doSync := fs.Bool("sync", false, "sync before printing")
 	if err := fs.Parse(args); err != nil {
-		return nil
+		return flagErr(err)
 	}
 	re, err := setup(false)
 	if err != nil {
@@ -453,7 +537,7 @@ func runStatus(args []string) error {
 func runDoctor(args []string) error {
 	fs := newFlags("doctor")
 	if err := fs.Parse(args); err != nil {
-		return nil
+		return flagErr(err)
 	}
 	ok := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("✓")
 	bad := lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Render("✕")

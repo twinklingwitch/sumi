@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
@@ -24,26 +23,26 @@ func pCenter(s string, w int) string { return lipgloss.PlaceHorizontal(w, lipglo
 
 // pBigGlyph renders the subject for a quiz or lesson, drawing image-only
 // radicals in block characters. reveal=false never shows a radical's name.
-func (e *Env) pBigGlyph(s *store.Subject, reveal bool) (string, tea.Cmd) {
+func (e *Env) pBigGlyph(s *store.Subject, reveal bool) string {
 	st := lipgloss.NewStyle().Foreground(typeColor(s.Object)).Bold(true)
 	if g := s.Glyph(); g != "" {
 		if lipgloss.Width(g) <= 12 {
 			g = strings.Join(strings.Split(g, ""), " ")
 		}
-		return st.Render(g), nil
+		return st.Render(g)
 	}
 	if ci, ok := pickImage(s.CharacterImages); ok && e.Settings.RenderRadicalArt && e.assets != nil {
 		if img, ok := e.assets.Image(ci.URL); ok {
-			return renderImage(img, 12, 6, typeColor(s.Object), lipgloss.NoColor{}), nil
+			return renderImage(img, 12, 6, typeColor(s.Object), lipgloss.NoColor{})
 		}
 		if !e.assets.Failed(ci.URL) {
-			return sFaint.Render("(loading image)"), e.assets.Load(ci)
+			return sFaint.Render("(loading image)")
 		}
 	}
 	if reveal {
-		return st.Render("(" + s.Slug + ")"), nil
+		return st.Render("(" + s.Slug + ")")
 	}
-	return sFaint.Render("(image unavailable)"), nil
+	return sFaint.Render("(image unavailable)")
 }
 
 // ── Dashboard ────────────────────────────────────────────────────────────
@@ -95,7 +94,7 @@ func (d *dashboardScreen) plainView() string {
 		maxV = max(maxV, v)
 	}
 	shown := 0
-	start := now.Truncate(time.Hour)
+	start := store.HourStart(now)
 	for i, v := range fc {
 		if v == 0 {
 			continue
@@ -156,7 +155,7 @@ func (q *quizScreen) plainView() string {
 	}
 	lines := []string{sMuted.Render(fill(status, right, w)), "", ""}
 
-	g, _ := q.env.pBigGlyph(sub, false)
+	g := q.env.pBigGlyph(sub, false)
 	for _, l := range strings.Split(g, "\n") {
 		lines = append(lines, pCenter(l, w))
 	}
@@ -257,7 +256,7 @@ func (l *lessonScreen) plainView() string {
 		}
 	}
 	top := []string{head, " batch: " + strings.Join(items, " "), ""}
-	g, _ := l.env.pBigGlyph(sub, true)
+	g := l.env.pBigGlyph(sub, true)
 	for _, gl := range strings.Split(g, "\n") {
 		top = append(top, pCenter(gl, w))
 	}

@@ -343,7 +343,7 @@ func (l *lessonScreen) View() string {
 	}
 
 	sub := l.cur().Subject
-	block, _ := l.env.bigGlyph(sub, w-4, 7, true)
+	block := l.env.bigGlyph(sub, w-4, 7, true)
 	meaningLine := lipgloss.NewStyle().Foreground(cOnColor).Background(typeColor(sub.Object)).Bold(true).Width(w - 4).Align(lipgloss.Center).
 		Render(sub.PrimaryMeaning() + "  ·  " + typeName(sub.Object) + fmt.Sprintf("  ·  Level %d", sub.Level))
 	block = lipgloss.NewStyle().PaddingLeft(2).Render(block + "\n" + meaningLine)

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"strings"
@@ -23,6 +24,10 @@ import (
 type harness struct {
 	t   *testing.T
 	app *App
+	// late receives results of commands that outlived run's wait (slow
+	// network calls on a busy machine, timers); they're delivered on the
+	// next send or waitFor instead of being lost.
+	late chan tea.Msg
 }
 
 func newHarness(t *testing.T, w, ht int) (*harness, func()) {
@@ -48,7 +53,7 @@ func newHarness(t *testing.T, w, ht int) (*harness, func()) {
 	settings.AutoSyncMinutes = 0
 	env := &Env{Store: st, Client: client, Paths: paths, Settings: &settings, Log: log.New(io.Discard, "", 0),
 		Version: "test", Demo: true, NewClient: func(string) *api.Client { return client }}
-	h := &harness{t: t, app: NewApp(env)}
+	h := &harness{t: t, app: NewApp(env), late: make(chan tea.Msg, 1024)}
 	h.size(w, ht)
 	return h, srv.Close
 }
@@ -58,12 +63,20 @@ func (h *harness) size(w, ht int) { h.send(tea.WindowSizeMsg{Width: w, Height: h
 func (h *harness) send(msg tea.Msg) {
 	h.t.Helper()
 	queue := []tea.Msg{msg}
+	for drained := false; !drained; {
+		select {
+		case m := <-h.late:
+			queue = append([]tea.Msg{m}, queue...)
+		default:
+			drained = true
+		}
+	}
 	for steps := 0; len(queue) > 0 && steps < 200; steps++ {
 		m := queue[0]
 		queue = queue[1:]
 		if b, ok := m.(tea.BatchMsg); ok {
 			for _, c := range b {
-				queue = append(queue, run(c)...)
+				queue = append(queue, h.run(c)...)
 			}
 			continue
 		}
@@ -71,13 +84,14 @@ func (h *harness) send(msg tea.Msg) {
 			continue
 		}
 		_, cmd := h.app.Update(m)
-		queue = append(queue, run(cmd)...)
+		queue = append(queue, h.run(cmd)...)
 		_ = h.app.View()
 	}
 }
 
-// run executes a command if it finishes promptly (skipping timers).
-func run(cmd tea.Cmd) []tea.Msg {
+// run executes a command, returning its message if it finishes promptly.
+// Slower ones keep running and are delivered later through h.late.
+func (h *harness) run(cmd tea.Cmd) []tea.Msg {
 	if cmd == nil {
 		return nil
 	}
@@ -90,8 +104,34 @@ func run(cmd tea.Cmd) []tea.Msg {
 		}
 		return []tea.Msg{m}
 	case <-time.After(150 * time.Millisecond):
+		go func() {
+			if m := <-ch; m != nil {
+				select {
+				case h.late <- m:
+				default:
+				}
+			}
+		}()
 		return nil
 	}
+}
+
+// waitFor delivers late messages until cond holds or the timeout passes.
+func (h *harness) waitFor(cond func() bool, timeout time.Duration) bool {
+	deadline := time.After(timeout)
+	for !cond() {
+		select {
+		case m := <-h.late:
+			h.send(m)
+		case <-deadline:
+			return cond()
+		}
+	}
+	return true
+}
+
+func (h *harness) topIs(want any) func() bool {
+	return func() bool { return fmt.Sprintf("%T", h.app.top()) == fmt.Sprintf("%T", want) }
 }
 
 func (h *harness) key(keys ...string) {
@@ -173,6 +213,7 @@ func TestReviewSessionToSummary(t *testing.T) {
 		}
 		h.key("i", "enter")
 	}
+	h.waitFor(h.topIs(&summaryScreen{}), 10*time.Second)
 	if _, ok := h.app.top().(*summaryScreen); !ok {
 		t.Fatalf("expected summary, got %T", h.app.top())
 	}
@@ -210,6 +251,7 @@ func TestLessonFlowStartsAssignments(t *testing.T) {
 			break
 		}
 	}
+	h.waitFor(h.topIs(&summaryScreen{}), 10*time.Second)
 	if _, ok := h.app.top().(*summaryScreen); !ok {
 		t.Fatalf("expected summary, got %T", h.app.top())
 	}
@@ -308,6 +350,7 @@ func TestUndoInReviews(t *testing.T) {
 	q.input.SetValue(correctAnswer(it, q.q))
 	h.key("enter")
 	h.key("enter") // move on: now it is sent
+	h.waitFor(func() bool { return st.Assignment(it.Subject.ID).SRSStage != before }, 10*time.Second)
 	if got := st.Assignment(it.Subject.ID).SRSStage; got != before+1 {
 		t.Fatalf("after moving on the review should be submitted once: stage %d → %d", before, got)
 	}

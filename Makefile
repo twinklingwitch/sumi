@@ -1,5 +1,6 @@
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 1.0.0)
-COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+# A tagged commit builds as its tag (v1.2.0); anything else as dev+<commit>.
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo dev+$(COMMIT))
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 
 .PHONY: build install test lint fmt demo snapshot clean

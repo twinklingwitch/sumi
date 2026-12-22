@@ -4,11 +4,12 @@
 package store
 
 import (
+	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -94,37 +95,100 @@ type Store struct {
 	dir string
 	mu  sync.RWMutex
 
-	subjects       subjectFile
-	progress       progressFile
+	// saveMu serialises writes to disk. It is taken before mu and lets the
+	// slow part of a save (compression, fsync) run without blocking readers.
+	saveMu sync.Mutex
+	// flushMu keeps two syncs from delivering the same queued write twice.
+	flushMu sync.Mutex
+
+	subjects subjectFile
+	progress progressFile
+	// gen changes whenever the store is wiped, so that work begun for one
+	// account cannot write its results into the next one's data.
+	gen int
+	// subjectsRev counts changes to subjects; subjectsSaved is the revision
+	// on disk. The subject file is large and rarely changes.
+	subjectsRev    int
+	subjectsSaved  int
+	recovered      string
 	asgBySubject   map[int]*Assignment
 	statBySubject  map[int]*ReviewStatistic
 	studyBySubject map[int]*StudyMaterial
 }
 
+const (
+	subjectsName = "subjects.json.gz"
+	progressName = "progress.json.gz"
+)
+
 // Open loads the store from dir, creating an empty one if absent.
+//
+// A damaged subject cache is simply downloaded again. The progress file also
+// holds answers that haven't been delivered yet, so if it is damaged it is
+// moved aside rather than deleted; Recovered then says where to.
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	s := &Store{dir: dir}
 	s.reset()
-	if err := readGz(filepath.Join(dir, "subjects.json.gz"), &s.subjects); err != nil && !errors.Is(err, os.ErrNotExist) {
+
+	err := readGz(filepath.Join(dir, subjectsName), &s.subjects)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case isIOError(err):
 		return nil, fmt.Errorf("loading subject cache: %w", err)
+	case err != nil, s.subjects.Version != schemaVersion:
+		s.subjects = emptySubjects()
+	default:
+		s.subjectsSaved = s.subjectsRev
 	}
-	if err := readGz(filepath.Join(dir, "progress.json.gz"), &s.progress); err != nil && !errors.Is(err, os.ErrNotExist) {
+
+	path := filepath.Join(dir, progressName)
+	err = readGz(path, &s.progress)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case isIOError(err):
 		return nil, fmt.Errorf("loading progress cache: %w", err)
-	}
-	if s.subjects.Version != schemaVersion || s.progress.Version != schemaVersion {
-		s.reset()
+	case err != nil:
+		aside := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		if rerr := os.Rename(path, aside); rerr != nil {
+			return nil, fmt.Errorf("loading progress cache: %w", errors.Join(err, rerr))
+		}
+		s.recovered = fmt.Sprintf("local progress was unreadable (%v) and will be downloaded again; the damaged file was kept as %s", err, aside)
+		s.progress = emptyProgress()
+	case s.progress.Version != schemaVersion:
+		pending := s.progress.Pending
+		s.progress = emptyProgress()
+		s.progress.Pending = pending
 	}
 	s.fillMaps()
 	s.reindex()
 	return s, nil
 }
 
+// Recovered describes data that could not be loaded by Open, or is empty.
+func (s *Store) Recovered() string { return s.recovered }
+
+// isIOError tells a file that couldn't be read from one with bad contents.
+func isIOError(err error) bool {
+	var pe *os.PathError
+	return errors.As(err, &pe)
+}
+
+func emptySubjects() subjectFile {
+	return subjectFile{Version: schemaVersion, Subjects: map[int]*Subject{}}
+}
+
+func emptyProgress() progressFile {
+	return progressFile{Version: schemaVersion, Cursors: map[string]time.Time{}}
+}
+
 func (s *Store) reset() {
-	s.subjects = subjectFile{Version: schemaVersion, Subjects: map[int]*Subject{}}
-	s.progress = progressFile{Version: schemaVersion, Cursors: map[string]time.Time{}}
+	s.gen++
+	s.subjectsRev++
+	s.subjects = emptySubjects()
+	s.progress = emptyProgress()
 	s.fillMaps()
 }
 
@@ -167,11 +231,13 @@ func (s *Store) reindex() {
 
 // Clear wipes every cached file (used on logout).
 func (s *Store) Clear() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reset()
 	s.reindex()
-	for _, f := range []string{"subjects.json.gz", "progress.json.gz"} {
+	for _, f := range []string{subjectsName, progressName} {
 		if err := os.Remove(filepath.Join(s.dir, f)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -179,21 +245,88 @@ func (s *Store) Clear() error {
 	return nil
 }
 
-// Save persists everything.
-func (s *Store) Save() error {
+// errWiped aborts a sync whose store was cleared underneath it.
+var errWiped = fmt.Errorf("local data was cleared during the sync: %w", context.Canceled)
+
+// Generation identifies the current contents: it changes when the store is
+// wiped or handed to another account.
+func (s *Store) Generation() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if err := writeGz(filepath.Join(s.dir, "subjects.json.gz"), &s.subjects); err != nil {
+	return s.gen
+}
+
+// update runs fn with the store locked, unless it was wiped since gen.
+func (s *Store) update(gen int, fn func()) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen != gen {
+		return errWiped
+	}
+	fn()
+	return nil
+}
+
+// SetUser records the signed-in user. If the cached data belongs to someone
+// else it is discarded first, along with any answers they had queued;
+// discarded is how many.
+func (s *Store) SetUser(u api.User) (discarded int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old := s.progress.User; old != nil && old.ID != "" && u.ID != "" && old.ID != u.ID {
+		discarded = len(s.progress.Pending)
+		s.reset()
+		s.reindex()
+	}
+	s.progress.User = &u
+	return discarded
+}
+
+// Save persists everything.
+func (s *Store) Save() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	path := filepath.Join(s.dir, subjectsName)
+	_, statErr := os.Stat(path)
+	s.mu.RLock()
+	rev := s.subjectsRev
+	var data []byte
+	var err error
+	stale := rev != s.subjectsSaved || statErr != nil
+	if stale {
+		data, err = encodeGz(&s.subjects)
+	}
+	s.mu.RUnlock()
+	if err != nil {
 		return err
 	}
-	return writeGz(filepath.Join(s.dir, "progress.json.gz"), &s.progress)
+	if stale {
+		if err := config.WriteFileAtomic(path, data, 0o600); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.subjectsSaved = rev
+		s.mu.Unlock()
+	}
+	return s.saveProgress()
 }
 
 // SaveProgress persists user progress only (fast path after reviews).
 func (s *Store) SaveProgress() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	return s.saveProgress()
+}
+
+// saveProgress requires saveMu.
+func (s *Store) saveProgress() error {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return writeGz(filepath.Join(s.dir, "progress.json.gz"), &s.progress)
+	data, err := encodeGz(&s.progress)
+	s.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	return config.WriteFileAtomic(filepath.Join(s.dir, progressName), data, 0o600)
 }
 
 func readGz(path string, v any) error {
@@ -210,21 +343,19 @@ func readGz(path string, v any) error {
 	return json.NewDecoder(zr).Decode(v)
 }
 
-func writeGz(path string, v any) error {
-	pr, pw := io.Pipe()
-	go func() {
-		zw, _ := gzip.NewWriterLevel(pw, gzip.BestSpeed)
-		err := json.NewEncoder(zw).Encode(v)
-		if cerr := zw.Close(); err == nil {
-			err = cerr
-		}
-		pw.CloseWithError(err)
-	}()
-	data, err := io.ReadAll(pr)
+func encodeGz(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return config.WriteFileAtomic(path, data, 0o600)
+	if err := json.NewEncoder(zw).Encode(v); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // ── Accessors ────────────────────────────────────────────────────────────
@@ -342,6 +473,13 @@ func (s *Store) LevelProgressions() []LevelProgression {
 
 // ── Mutations ────────────────────────────────────────────────────────────
 
+// SetLastSync overrides when the data was last synced.
+func (s *Store) SetLastSync(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.progress.LastSync = t
+}
+
 // PutAssignment inserts or replaces an assignment.
 func (s *Store) PutAssignment(r api.Resource[api.Assignment]) {
 	s.mu.Lock()
@@ -349,7 +487,13 @@ func (s *Store) PutAssignment(r api.Resource[api.Assignment]) {
 	s.putAssignment(r)
 }
 
+// The put helpers skip data older than what is stored: a page fetched just
+// before a review was submitted can arrive after the review's result.
+
 func (s *Store) putAssignment(r api.Resource[api.Assignment]) {
+	if old := s.progress.Assignments[r.ID]; old != nil && old.UpdatedAt.After(r.DataUpdatedAt) {
+		return
+	}
 	a := &Assignment{ID: r.ID, UpdatedAt: r.DataUpdatedAt, Assignment: r.Data}
 	s.progress.Assignments[r.ID] = a
 	s.asgBySubject[a.SubjectID] = a
@@ -363,6 +507,9 @@ func (s *Store) PutReviewStatistic(r api.Resource[api.ReviewStatistic]) {
 }
 
 func (s *Store) putReviewStatistic(r api.Resource[api.ReviewStatistic]) {
+	if old := s.progress.ReviewStatistics[r.ID]; old != nil && old.UpdatedAt.After(r.DataUpdatedAt) {
+		return
+	}
 	st := &ReviewStatistic{ID: r.ID, UpdatedAt: r.DataUpdatedAt, ReviewStatistic: r.Data}
 	s.progress.ReviewStatistics[r.ID] = st
 	s.statBySubject[st.SubjectID] = st
@@ -376,6 +523,9 @@ func (s *Store) PutStudyMaterial(r api.Resource[api.StudyMaterial]) {
 }
 
 func (s *Store) putStudyMaterial(r api.Resource[api.StudyMaterial]) {
+	if old := s.progress.StudyMaterials[r.ID]; old != nil && old.UpdatedAt.After(r.DataUpdatedAt) {
+		return
+	}
 	m := &StudyMaterial{ID: r.ID, UpdatedAt: r.DataUpdatedAt, StudyMaterial: r.Data}
 	s.progress.StudyMaterials[r.ID] = m
 	s.studyBySubject[m.SubjectID] = m
@@ -398,10 +548,15 @@ func (s *Store) Pending() []PendingOp {
 	return append([]PendingOp(nil), s.progress.Pending...)
 }
 
-func (s *Store) setPending(ops []PendingOp) {
-	s.mu.Lock()
-	s.progress.Pending = ops
-	s.mu.Unlock()
+// takePending removes op from the queue. The queue may have grown since op
+// was read, so it is matched by identity and nothing else is touched.
+func (s *Store) takePending(op PendingOp) {
+	for i, p := range s.progress.Pending {
+		if p.Kind == op.Kind && p.AssignmentID == op.AssignmentID && p.CreatedAt.Equal(op.CreatedAt) {
+			s.progress.Pending = append(s.progress.Pending[:i:i], s.progress.Pending[i+1:]...)
+			return
+		}
+	}
 }
 
 func (s *Store) pendingSet(kind string) map[int]bool {
@@ -514,7 +669,7 @@ func (s *Store) Forecast(now time.Time, hours int) []int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]int, hours)
-	start := now.Truncate(time.Hour)
+	start := HourStart(now)
 	for _, a := range s.progress.Assignments {
 		if a.SRSStage < 1 || a.SRSStage > 8 || a.AvailableAt == nil || !s.usable(a) {
 			continue
@@ -530,18 +685,27 @@ func (s *Store) Forecast(now time.Time, hours int) []int {
 	return out
 }
 
+// HourStart returns the start of t's hour in t's location. time.Truncate
+// works in UTC, which is wrong for zones offset by a fraction of an hour.
+func HourStart(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, t.Hour(), 0, 0, 0, t.Location())
+}
+
 // DailyForecast returns reviews due on each of the next `days` local days.
 func (s *Store) DailyForecast(now time.Time, days int) []int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]int, days)
 	y, m, d := now.Date()
-	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	// Count calendar days in UTC, where every day has 24 hours.
+	start := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 	for _, a := range s.progress.Assignments {
 		if a.SRSStage < 1 || a.SRSStage > 8 || a.AvailableAt == nil || !s.usable(a) || !a.AvailableAt.After(now) {
 			continue
 		}
-		idx := int(a.AvailableAt.In(now.Location()).Sub(start).Hours() / 24)
+		ay, am, ad := a.AvailableAt.In(now.Location()).Date()
+		idx := int(time.Date(ay, am, ad, 0, 0, 0, 0, time.UTC).Sub(start) / (24 * time.Hour))
 		if idx >= 0 && idx < days {
 			out[idx]++
 		}
@@ -793,13 +957,7 @@ func (s *Store) Search(query string, f SearchFilter) []SearchResult {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	q := strings.ToLower(strings.TrimSpace(query))
-	qKana := ""
-	if q != "" {
-		qKana = kana.ToHiragana(q, true)
-		if !kana.IsKanaString(qKana) {
-			qKana = ""
-		}
-	}
+	kanas := kana.FromRomaji(q)
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 200
@@ -825,7 +983,7 @@ func (s *Store) Search(query string, f SearchFilter) []SearchResult {
 		if q == "" {
 			score = 1
 		} else {
-			score = matchScore(sub, q, qKana)
+			score = matchScore(sub, q, kanas)
 		}
 		if score > 0 {
 			out = append(out, SearchResult{Subject: sub, Score: score})
@@ -850,7 +1008,8 @@ func (s *Store) Search(query string, f SearchFilter) []SearchResult {
 	return out
 }
 
-func matchScore(sub *Subject, q, qKana string) int {
+// matchScore rates sub against q; kanas are the readings q could spell.
+func matchScore(sub *Subject, q string, kanas []string) int {
 	best := 0
 	bump := func(v int) {
 		if v > best {
@@ -886,10 +1045,7 @@ func matchScore(sub *Subject, q, qKana string) int {
 	}
 	for _, r := range readings {
 		rd := kana.KatakanaToHiragana(r.Reading)
-		for _, qq := range []string{q, qKana} {
-			if qq == "" {
-				continue
-			}
+		for _, qq := range kanas {
 			bonus := 0
 			if r.AcceptedAnswer {
 				bonus = 25

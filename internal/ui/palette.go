@@ -59,11 +59,7 @@ func newPalette(a *App, width int) *palette {
 		{"Sync now", "ctrl+r", func() tea.Cmd { return func() tea.Msg { return requestSyncMsg{} } }},
 		{"Full resync", "Re-download everything", func() tea.Cmd { return func() tea.Msg { return requestSyncMsg{full: true} } }},
 		{"Keyboard shortcuts", "?", func() tea.Cmd { a.help = true; return nil }},
-		{"Sign out", "Remove token and local cache", func() tea.Cmd {
-			return func() tea.Msg {
-				return confirmMsg{title: "Sign out?", body: "Your API token and the local cache will be removed from this machine.", yes: func() tea.Msg { return logoutMsg{} }, danger: true}
-			}
-		}},
+		{"Sign out", "Remove token and local cache", func() tea.Cmd { return confirmSignOut(env) }},
 		{"Quit", "q", func() tea.Cmd { return func() tea.Msg { return quitMsg{} } }},
 	}
 	p.filter()
@@ -71,14 +67,14 @@ func newPalette(a *App, width int) *palette {
 }
 
 func fuzzyMatch(s, q string) bool {
-	s, q = strings.ToLower(s), strings.ToLower(q)
+	want := []rune(strings.ToLower(q))
 	i := 0
-	for _, r := range s {
-		if i < len(q) && r == rune(q[i]) {
+	for _, r := range strings.ToLower(s) {
+		if i < len(want) && r == want[i] {
 			i++
 		}
 	}
-	return i == len(q)
+	return i == len(want)
 }
 
 // matchRank scores a command name against a query: prefix > word prefix >

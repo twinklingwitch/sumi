@@ -25,8 +25,12 @@ import (
 	"github.com/srwiley/rasterx"
 
 	"github.com/twinklingwitch/sumi/internal/api"
+	"github.com/twinklingwitch/sumi/internal/config"
 	"github.com/twinklingwitch/sumi/internal/store"
 )
+
+// imageRetry is how long a failed image is left alone.
+const imageRetry = time.Minute
 
 // assets downloads and caches radical images and pronunciation audio.
 type assets struct {
@@ -35,12 +39,12 @@ type assets struct {
 
 	mu      sync.Mutex
 	images  map[string]image.Image
-	failed  map[string]bool
+	failed  map[string]time.Time
 	loading map[string]bool
 }
 
 func newAssets(dir string, c *api.Client) *assets {
-	return &assets{dir: dir, client: c, images: map[string]image.Image{}, failed: map[string]bool{}, loading: map[string]bool{}}
+	return &assets{dir: dir, client: c, images: map[string]image.Image{}, failed: map[string]time.Time{}, loading: map[string]bool{}}
 }
 
 type assetLoadedMsg struct{ url string }
@@ -55,14 +59,18 @@ func (a *assets) fetch(ctx context.Context, url, ext string) (string, error) {
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
-	data, err := a.client.Download(ctx, url)
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	data, err := client.Download(ctx, url)
 	if err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(a.dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	// Atomically, or an interrupted download is taken for a cached file.
+	if err := config.WriteFileAtomic(path, data, 0o600); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -113,14 +121,15 @@ func (a *assets) Image(url string) (image.Image, bool) {
 func (a *assets) Failed(url string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.failed[url]
+	_, ok := a.failed[url]
+	return ok
 }
 
 // Load returns a command that fetches and decodes an image, or nil if it
 // is already available or in flight.
 func (a *assets) Load(ci api.CharacterImage) tea.Cmd {
 	a.mu.Lock()
-	if _, ok := a.images[ci.URL]; ok || a.loading[ci.URL] || a.failed[ci.URL] {
+	if _, ok := a.images[ci.URL]; ok || a.loading[ci.URL] || time.Since(a.failed[ci.URL]) < imageRetry {
 		a.mu.Unlock()
 		return nil
 	}
@@ -133,8 +142,9 @@ func (a *assets) Load(ci api.CharacterImage) tea.Cmd {
 		a.mu.Lock()
 		delete(a.loading, ci.URL)
 		if err != nil {
-			a.failed[ci.URL] = true
+			a.failed[ci.URL] = time.Now()
 		} else {
+			delete(a.failed, ci.URL)
 			a.images[ci.URL] = img
 		}
 		a.mu.Unlock()
@@ -266,8 +276,7 @@ func findPlayer(preferred string) ([]string, error) {
 		{"afplay"},
 		{"cvlc", "--play-and-exit", "--quiet"},
 	}
-	if preferred != "" {
-		parts := strings.Fields(preferred)
+	if parts := strings.Fields(preferred); len(parts) > 0 {
 		if _, err := exec.LookPath(parts[0]); err == nil {
 			return parts, nil
 		}

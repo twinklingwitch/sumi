@@ -1,6 +1,9 @@
 package kana
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestToHiragana(t *testing.T) {
 	cases := []struct {
@@ -48,5 +51,13 @@ func TestIncrementalIsIdempotent(t *testing.T) {
 func TestIsKanaString(t *testing.T) {
 	if !IsKanaString("らーめん") || IsKanaString("ramen") || IsKanaString("") || IsKanaString("日本") {
 		t.Fatal("IsKanaString misclassified input")
+	}
+}
+
+func TestFromRomaji(t *testing.T) {
+	for in, want := range map[string]string{"onna": "おんな", "konnichiwa": "こんにちわ", "midori": "みどり", "kyou": "きょう"} {
+		if got := FromRomaji(in); !slices.Contains(got, want) {
+			t.Errorf("FromRomaji(%q) = %q, want it to include %q", in, got, want)
+		}
 	}
 }
