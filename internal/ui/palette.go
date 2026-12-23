@@ -35,13 +35,13 @@ func newPalette(a *App, width int) *palette {
 		if s := newReviewSession(env); s != nil {
 			return push(s)
 		}
-		return toast("No reviews available right now", toastInfo)
+		return noneDue(env, "reviews")
 	}
 	startLessons := func() tea.Cmd {
 		if s := newLessonSession(env); s != nil {
 			return push(s)
 		}
-		return toast("No lessons available right now", toastInfo)
+		return noneDue(env, "lessons")
 	}
 	p.all = []command{
 		{"Start reviews", "Begin a review session", startReviews},

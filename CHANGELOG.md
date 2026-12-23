@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - Simple mode (`--simple`, or `"simple": true`): a plain, Unix-style interface with
   mutt/newsboat-like layout and keys, the terminal's ANSI colours, man-page style item pages,
@@ -11,6 +11,15 @@
   and puts it back in the field for editing. Completed items are now sent to WaniKani when you
   move to the next question rather than immediately, so even an item's final answer can be undone.
   Answers held this way are queued for the next sync if Sumi exits. Turn it off with `allow_undo`.
+- Notes and synonyms can be edited offline. They are queued like answers, and merged with changes made
+  on another device.
+- Vacation mode is respected: nothing is shown as due, and queued answers wait until it ends.
+- Only one copy of Sumi changes the data at a time. A second one says so, and `sumi sync` from cron
+  leaves the work to a running app.
+- Resetting your level on WaniKani is picked up by the next sync, and `sumi sync --full` removes items
+  WaniKani no longer has.
+- Released under the GNU GPL v3.0.
+- Prebuilt binaries for Linux, FreeBSD, macOS and Windows.
 - Review and recent-mistake lists keep a stable order instead of reshuffling on every redraw.
 
 Fixes:
@@ -29,6 +38,7 @@ Fixes:
   is judged against each meaning separately.
 - Search understands romaji such as `onna`, keeps the selection during a sync, and names unknown
   filter values.
+- Keys that arrive together, as over a slow SSH connection, are no longer ignored.
 - Radical images that failed to load are retried.
 - Simple mode: `Q` in a lesson goes to the quiz, `p` on an item plays its audio, and completing
   after a space no longer crashes.

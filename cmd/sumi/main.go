@@ -88,7 +88,7 @@ Usage:
 Commands:
   login        Store a WaniKani personal access token
   logout       Remove the stored token and local cache
-  sync         Download changes and deliver queued answers
+  sync         Download changes and deliver anything queued
   status       Print lesson/review counts (for scripts and status bars)
   doctor       Check configuration, connectivity and dependencies
   version      Print version information
@@ -187,10 +187,40 @@ type runtimeEnv struct {
 	logFile  io.Closer
 	baseURL  string
 	cleanup  func()
+	locked   bool // no other copy of Sumi can change the data
 }
 
-func setup(isDemo bool) (*runtimeEnv, error) {
+// lockMode says what a command does about another running copy of Sumi.
+type lockMode int
+
+const (
+	lockNone lockMode = iota // only reads local data
+	lockTry                  // changes it if possible
+	lockMust                 // changes it
+)
+
+// lockWait allows for a `sumi sync` run from cron to finish first.
+var lockWait = 3 * time.Second
+
+func lockData(dir string, mode lockMode) (unlock func(), err error) {
+	deadline := time.Now().Add(lockWait)
+	for {
+		unlock, err = store.Lock(dir)
+		if !errors.Is(err, store.ErrLocked) || mode == lockTry || time.Now().After(deadline) {
+			return unlock, err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func setup(isDemo bool, mode lockMode) (*runtimeEnv, error) {
 	re := &runtimeEnv{cleanup: func() {}}
+	ready := false
+	defer func() {
+		if !ready {
+			re.close()
+		}
+	}()
 	var srv *demo.Server
 	if isDemo {
 		dir, err := os.MkdirTemp("", "sumi-demo-*")
@@ -212,6 +242,16 @@ func setup(isDemo bool) (*runtimeEnv, error) {
 	}
 	if err := re.paths.Ensure(); err != nil {
 		return nil, err
+	}
+	if mode != lockNone && !isDemo {
+		unlock, err := lockData(re.paths.DataDir(), mode)
+		switch {
+		case err == nil:
+			re.locked = true
+			re.cleanup = unlock
+		case !errors.Is(err, store.ErrLocked) || mode == lockMust:
+			return nil, err
+		}
 	}
 	s, err := config.LoadSettings(re.paths)
 	if err != nil {
@@ -237,13 +277,13 @@ func setup(isDemo bool) (*runtimeEnv, error) {
 	re.store, err = store.Open(re.paths.DataDir())
 	if err != nil {
 		// Never delete it here: it may hold answers not yet delivered.
-		re.close()
 		return nil, err
 	}
 	if msg := re.store.Recovered(); msg != "" {
 		re.logger.Print(msg)
 		fmt.Fprintln(os.Stderr, "warning:", msg)
 	}
+	ready = true
 	return re, nil
 }
 
@@ -275,7 +315,10 @@ func runTUI(args []string) error {
 	if !term.IsTerminal(os.Stdout.Fd()) {
 		return errors.New("the interactive app needs a terminal; try `sumi status` for scripts")
 	}
-	re, err := setup(*isDemo)
+	re, err := setup(*isDemo, lockMust)
+	if errors.Is(err, store.ErrLocked) {
+		return errors.New("already running in another terminal; use that one, or quit it first")
+	}
 	if err != nil {
 		return err
 	}
@@ -331,7 +374,10 @@ func runLogin(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return flagErr(err)
 	}
-	re, err := setup(false)
+	re, err := setup(false, lockMust)
+	if errors.Is(err, store.ErrLocked) {
+		return errors.New("the app is running in another terminal; quit it first")
+	}
 	if err != nil {
 		return err
 	}
@@ -368,7 +414,7 @@ func runLogin(args []string) error {
 		return err
 	}
 	if n := re.store.SetUser(u.Data); n > 0 {
-		fmt.Fprintf(os.Stderr, "warning: discarded %d undelivered answers that belonged to another account\n", n)
+		fmt.Fprintf(os.Stderr, "warning: discarded %d undelivered changes that belonged to another account\n", n)
 	}
 	if err := re.store.Save(); err != nil {
 		return err
@@ -384,13 +430,16 @@ func runLogout(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return flagErr(err)
 	}
-	re, err := setup(false)
+	re, err := setup(false, lockMust)
+	if errors.Is(err, store.ErrLocked) {
+		return errors.New("the app is running in another terminal; quit it first")
+	}
 	if err != nil {
 		return err
 	}
 	defer re.close()
 	if n := len(re.store.Pending()); n > 0 && !*keep {
-		fmt.Fprintf(os.Stderr, "warning: %d queued answers have not been delivered and will be discarded\n", n)
+		fmt.Fprintf(os.Stderr, "warning: %d queued changes have not been delivered and will be discarded\n", n)
 	}
 	if err := config.DeleteToken(re.paths); err != nil {
 		return err
@@ -414,7 +463,14 @@ func runSync(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return flagErr(err)
 	}
-	re, err := setup(false)
+	re, err := setup(false, lockMust)
+	if errors.Is(err, store.ErrLocked) {
+		// Not a failure: a sync from cron may well meet a running app.
+		if !*quiet {
+			fmt.Fprintln(os.Stderr, "Sumi is running and keeps itself in sync; nothing done. Press ctrl+r there to sync now.")
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -439,13 +495,13 @@ func runSync(args []string) error {
 		fmt.Fprint(os.Stderr, "\r\x1b[2K")
 	}
 	for _, r := range rep.Reasons {
-		re.logger.Print("queued answer ", r)
+		re.logger.Print("queued change ", r)
 	}
 	if rep.Dropped > 0 {
-		fmt.Fprintf(os.Stderr, "warning: %d queued answers were declined and dropped; see %s\n", rep.Dropped, re.paths.LogFile())
+		fmt.Fprintf(os.Stderr, "warning: %d queued changes were declined and dropped; see %s\n", rep.Dropped, re.paths.LogFile())
 	}
 	if rep.Blocked > 0 {
-		fmt.Fprintf(os.Stderr, "warning: %d queued answers can't be sent: the token lacks permission (reviews:create, assignments:start)\n", rep.Blocked)
+		fmt.Fprintf(os.Stderr, "warning: %d queued changes can't be sent: the token lacks permission (reviews:create, assignments:start, study_materials:create and :update)\n", rep.Blocked)
 	}
 	if err != nil {
 		return err
@@ -458,7 +514,7 @@ func runSync(args []string) error {
 		fmt.Printf("✓ %s sync in %s — %d subjects, %d assignments, %d statistics updated",
 			kind, rep.Duration.Round(time.Millisecond), rep.Subjects, rep.Assignments, rep.Statistics)
 		if rep.Flushed > 0 {
-			fmt.Printf(", %d queued answers delivered", rep.Flushed)
+			fmt.Printf(", %d queued changes delivered", rep.Flushed)
 		}
 		fmt.Println()
 	}
@@ -473,12 +529,16 @@ func runStatus(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return flagErr(err)
 	}
-	re, err := setup(false)
+	mode := lockNone
+	if *doSync {
+		mode = lockTry // a running app does the syncing itself
+	}
+	re, err := setup(false, mode)
 	if err != nil {
 		return err
 	}
 	defer re.close()
-	if *doSync && re.token != "" {
+	if *doSync && re.locked && re.token != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if _, err := re.store.Sync(ctx, re.client(re.token), false, nil); err != nil {
@@ -542,7 +602,7 @@ func runDoctor(args []string) error {
 	ok := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("✓")
 	bad := lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Render("✕")
 	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("3")).Render("!")
-	re, err := setup(false)
+	re, err := setup(false, lockNone)
 	if err != nil {
 		fmt.Println(bad, "Setup:", err)
 		return err
@@ -575,7 +635,7 @@ func runDoctor(args []string) error {
 		fmt.Println(warn, "Data     not downloaded yet — run `sumi sync`")
 	}
 	if n := len(re.store.Pending()); n > 0 {
-		fmt.Printf("%s Queue    %d answers waiting to be delivered\n", warn, n)
+		fmt.Printf("%s Queue    %d changes waiting to be delivered\n", warn, n)
 	}
 	for _, p := range []string{"mpv", "ffplay", "mpg123", "afplay", "cvlc"} {
 		if path, err := lookPath(p); err == nil {

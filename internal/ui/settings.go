@@ -128,7 +128,7 @@ var settingsList = []setting{
 			}
 			s.AutoSyncMinutes = opts[(idx+d+len(opts))%len(opts)]
 		}},
-	{section: "Account", label: "Sync now", desc: "Deliver queued answers and download changes.",
+	{section: "Account", label: "Sync now", desc: "Deliver queued changes and download changes.",
 		action: func(*Env) tea.Cmd { return func() tea.Msg { return requestSyncMsg{} } }},
 	{section: "Account", label: "Full resync", desc: "Discard sync cursors and re-download everything. Useful if data looks out of date.",
 		action: func(*Env) tea.Cmd { return func() tea.Msg { return requestSyncMsg{full: true} } }},
@@ -140,7 +140,7 @@ var settingsList = []setting{
 func confirmSignOut(env *Env) tea.Cmd {
 	body := "Your API token and the local cache will be removed from this machine."
 	if n := len(env.Store.Pending()); n > 0 {
-		body += fmt.Sprintf(" %s not sent to WaniKani yet will be lost.", plural(n, "answer"))
+		body += fmt.Sprintf(" %s not sent to WaniKani yet will be lost.", plural(n, "change"))
 	}
 	return func() tea.Msg {
 		return confirmMsg{title: "Sign out?", body: body, yes: func() tea.Msg { return logoutMsg{} }, danger: true}

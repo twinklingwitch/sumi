@@ -84,7 +84,7 @@ func (d *dashboardScreen) plainView() string {
 		lipgloss.NewStyle().Foreground(cEnlight).Render("enlightened"), srs[8],
 		lipgloss.NewStyle().Foreground(cBurned).Render("burned"), srs[9]))
 	if u.CurrentVacationStartedAt != nil {
-		b = append(b, lab("Vacation")+sWarn.Render("on (reviews are paused on WaniKani)"))
+		b = append(b, lab("Vacation")+sWarn.Render("on (no lessons or reviews until it is turned off on wanikani.com)"))
 	}
 
 	// Forecast as a histogram of the hours that have reviews.
@@ -416,7 +416,11 @@ func (d *detailScreen) plainView() string {
 		case a.SRSStage == 9:
 			line += ", never reviewed again"
 		case a.AvailableAt != nil:
-			line += ", next review " + relTime(*a.AvailableAt, now) + " (" + a.AvailableAt.Local().Format("Mon 2 Jan 15:04") + ")"
+			what := ", next review "
+			if !a.AvailableAt.After(now) {
+				what = ", review due "
+			}
+			line += what + relTime(*a.AvailableAt, now) + " (" + a.AvailableAt.Local().Format("Mon 2 Jan 15:04") + ")"
 		}
 		b = append(b, ind(line))
 		date := func(t *time.Time) string {

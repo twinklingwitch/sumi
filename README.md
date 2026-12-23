@@ -13,8 +13,8 @@
 
 Sumi is a full-featured client for [WaniKani](https://www.wanikani.com), built on the official
 [API v2](https://docs.api.wanikani.com/20170710/). It keeps a local copy of the curriculum and your
-progress, so screens open instantly, searches run locally, and reviews still work offline. Answers
-made offline are queued and delivered on the next sync.
+progress, so screens open instantly, searches run locally, and reviews still work offline. Anything
+done offline (answers, lessons, notes and synonyms) is queued and delivered on the next sync.
 
 > Sumi is an independent, unofficial client. It is not affiliated with or endorsed by Tofugu LLC or
 > WaniKani. You need your own WaniKani account and API token.
@@ -40,7 +40,8 @@ made offline are queued and delivered on the next sync.
   `lv:5-10 type:kanji srs:apprentice water`.
 - **Item pages** with mnemonics, readings, context sentences, components, "found in", visually
   similar kanji, and your own accuracy and streaks.
-- **Synonyms and notes**: add or remove meaning synonyms and edit notes; changes sync to WaniKani.
+- **Synonyms and notes**: add or remove meaning synonyms and edit notes; changes sync to WaniKani,
+  also when made offline.
 - **Level browser**: every item on a level, coloured by SRS stage.
 
 **Insight**
@@ -100,7 +101,9 @@ It is the same program with a different face:
 
 ## Installation
 
-Requires Go 1.24 or newer.
+Prebuilt binaries for Linux, FreeBSD, macOS and Windows are on the
+[releases page](https://github.com/twinklingwitch/sumi/releases). To build it yourself you need
+Go 1.24 or newer:
 
 ```sh
 go install github.com/twinklingwitch/sumi/cmd/sumi@latest
@@ -129,7 +132,8 @@ you can try every feature. Nothing is sent to WaniKani, and the temporary data i
 1. Create a personal access token at
    <https://www.wanikani.com/settings/personal_access_tokens>. For full functionality, enable
    `reviews:create`, `assignments:start`, `study_materials:create` and `study_materials:update`.
-   A read-only token works for browsing.
+   A read-only token works for browsing; what it isn't allowed to send stays queued until you use one
+   that is.
 2. Run `sumi` and paste the token, or run `sumi login`.
 3. The first sync downloads the curriculum, which takes about a minute. Later syncs are incremental.
 
@@ -169,7 +173,7 @@ sumi --simple            Plain, Unix-style interface (see Simple mode)
 sumi --no-color          Disable colours (NO_COLOR is honoured too)
 sumi login [--token T]   Store a token (reads from the terminal or stdin)
 sumi logout              Remove the token and local cache
-sumi sync [--full]       Download changes and deliver queued answers
+sumi sync [--full]       Download changes and deliver anything queued
 sumi status [--json] [--format F] [--sync]
 sumi doctor              Check configuration, connectivity and audio
 sumi version
@@ -184,13 +188,18 @@ run in a shell prompt or a tmux status line:
 set -g status-right '#(sumi status --format "{reviews}R {lessons}L")'
 ```
 
+`sumi sync` is safe to run from cron. Only one copy of Sumi changes the data at a time: while the app
+is open, which keeps itself in sync, `sumi sync` does nothing and `sumi status --sync` prints what is
+stored. `sumi sync --full` downloads everything again and clears out items WaniKani no longer has;
+you should rarely need it.
+
 ## Configuration
 
 Settings are edited in the app (`,`) and stored as JSON:
 
 | Platform | Config | Cache | Log |
 |---|---|---|---|
-| Linux | `~/.config/sumi/` | `~/.cache/sumi/` | `~/.local/state/sumi/sumi.log` |
+| Linux, FreeBSD | `~/.config/sumi/` | `~/.cache/sumi/` | `~/.local/state/sumi/sumi.log` |
 | macOS | `~/Library/Application Support/sumi/` | `~/Library/Caches/sumi/` | `~/.local/state/sumi/sumi.log` |
 | Windows | `%AppData%\sumi\` | `%LocalAppData%\sumi\` | `%UserProfile%\.local\state\sumi\` |
 
@@ -246,10 +255,15 @@ internal/ui        Bubble Tea application: screens, layout, theming
 internal/demo      In-process fake API with an original sample curriculum
 ```
 
-Reviews are submitted as soon as both halves of an item are answered, so ending a session early
-never loses completed work. If a submission fails with a network or server error, it is queued
+A review is submitted once both halves of an item are answered and you move on to the next question,
+which is what makes undo possible. Ending a session early never loses completed work, and if Sumi is
+closed first, the answer is queued. A submission that fails with a network or server error is queued
 with its original timestamp and replayed on the next sync. If WaniKani rejects it for good (for
-example, because the item was already reviewed elsewhere), the submission is dropped and logged.
+example, because the item was already reviewed elsewhere), it is dropped and logged.
+
+Notes and synonyms are queued as changes ("add this synonym"), so delivering one late keeps whatever
+you changed on another device in the meantime. During vacation mode nothing is due, and queued
+lessons and reviews wait until it ends.
 
 ## Development
 
@@ -267,3 +281,8 @@ Integration tests run against `internal/demo`, so they need no network or creden
 Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea),
 [Lip Gloss](https://github.com/charmbracelet/lipgloss) and
 [Bubbles](https://github.com/charmbracelet/bubbles). WaniKani is a trademark of Tofugu LLC.
+
+## License
+
+Copyright (C) 2026 twinklingwitch. Sumi is free software, released under the
+[GNU General Public License v3.0](LICENSE). It comes with no warranty.

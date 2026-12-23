@@ -62,7 +62,7 @@ type LevelProgression struct {
 
 // PendingOp is a write that could not be delivered and awaits retry.
 type PendingOp struct {
-	Kind             string    `json:"kind"` // "review" | "start"
+	Kind             string    `json:"kind"` // OpReview, OpStart or OpMaterial
 	AssignmentID     int       `json:"assignment_id"`
 	SubjectID        int       `json:"subject_id"`
 	IncorrectMeaning int       `json:"incorrect_meaning"`
@@ -70,6 +70,12 @@ type PendingOp struct {
 	CreatedAt        time.Time `json:"created_at"`
 	Attempts         int       `json:"attempts"`
 	LastError        string    `json:"last_error,omitempty"`
+
+	// For OpMaterial: what to change, leaving everything else as it is.
+	MeaningNote    *string  `json:"meaning_note,omitempty"`
+	ReadingNote    *string  `json:"reading_note,omitempty"`
+	AddSynonyms    []string `json:"add_synonyms,omitempty"`
+	RemoveSynonyms []string `json:"remove_synonyms,omitempty"`
 }
 
 type subjectFile struct {
@@ -268,15 +274,21 @@ func (s *Store) update(gen int, fn func()) error {
 }
 
 // SetUser records the signed-in user. If the cached data belongs to someone
-// else it is discarded first, along with any answers they had queued;
-// discarded is how many.
+// else it is discarded first, along with any changes they had queued;
+// discarded is how many. If the user went back to a lower level, their
+// progress is downloaded afresh by the next sync.
 func (s *Store) SetUser(u api.User) (discarded int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if old := s.progress.User; old != nil && old.ID != "" && u.ID != "" && old.ID != u.ID {
-		discarded = len(s.progress.Pending)
-		s.reset()
-		s.reindex()
+	if old := s.progress.User; old != nil {
+		switch {
+		case old.ID != "" && u.ID != "" && old.ID != u.ID:
+			discarded = len(s.progress.Pending)
+			s.reset()
+			s.reindex()
+		case u.Level < old.Level:
+			s.progress.Cursors = map[string]time.Time{}
+		}
 	}
 	s.progress.User = &u
 	return discarded
@@ -434,16 +446,24 @@ func (s *Store) ReviewStatistic(subjectID int) *ReviewStatistic {
 	return nil
 }
 
-// StudyMaterial returns the user's notes/synonyms for a subject, or nil.
+// StudyMaterial returns the user's notes/synonyms for a subject, including
+// edits not delivered yet, or nil.
 func (s *Store) StudyMaterial(subjectID int) *StudyMaterial {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if m := s.studyBySubject[subjectID]; m != nil {
-		c := *m
-		c.MeaningSynonyms = append([]string(nil), m.MeaningSynonyms...)
-		return &c
+	m, i := s.studyBySubject[subjectID], s.pendingMaterial(subjectID)
+	if m == nil && i < 0 {
+		return nil
 	}
-	return nil
+	c := StudyMaterial{StudyMaterial: api.StudyMaterial{SubjectID: subjectID}}
+	if m != nil {
+		c = *m
+		c.MeaningSynonyms = append([]string(nil), m.MeaningSynonyms...)
+	}
+	if i >= 0 {
+		applyMaterial(s.progress.Pending[i], &c.StudyMaterial)
+	}
+	return &c
 }
 
 // Synonyms returns user synonyms for a subject.
@@ -536,6 +556,10 @@ func (s *Store) putStudyMaterial(r api.Resource[api.StudyMaterial]) {
 // Enqueue stores a write for later delivery.
 func (s *Store) Enqueue(op PendingOp) {
 	s.mu.Lock()
+	if i := s.pendingMaterial(op.SubjectID); op.Kind == OpMaterial && i >= 0 {
+		op = mergeMaterial(s.progress.Pending[i], op)
+		s.progress.Pending = append(s.progress.Pending[:i:i], s.progress.Pending[i+1:]...)
+	}
 	s.progress.Pending = append(s.progress.Pending, op)
 	s.mu.Unlock()
 	_ = s.SaveProgress()
@@ -549,14 +573,16 @@ func (s *Store) Pending() []PendingOp {
 }
 
 // takePending removes op from the queue. The queue may have grown since op
-// was read, so it is matched by identity and nothing else is touched.
-func (s *Store) takePending(op PendingOp) {
+// was read, so it is matched by identity and nothing else is touched. It
+// returns false if op isn't there, as when a newer edit replaced it.
+func (s *Store) takePending(op PendingOp) bool {
 	for i, p := range s.progress.Pending {
-		if p.Kind == op.Kind && p.AssignmentID == op.AssignmentID && p.CreatedAt.Equal(op.CreatedAt) {
+		if p.Kind == op.Kind && p.AssignmentID == op.AssignmentID && p.SubjectID == op.SubjectID && p.CreatedAt.Equal(op.CreatedAt) {
 			s.progress.Pending = append(s.progress.Pending[:i:i], s.progress.Pending[i+1:]...)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (s *Store) pendingSet(kind string) map[int]bool {
@@ -570,6 +596,18 @@ func (s *Store) pendingSet(kind string) map[int]bool {
 }
 
 // ── Queries ──────────────────────────────────────────────────────────────
+
+// OnVacation reports whether vacation mode is on. WaniKani then offers no
+// lessons or reviews, and shifts every due date when it is turned off.
+func (s *Store) OnVacation() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.onVacation()
+}
+
+func (s *Store) onVacation() bool {
+	return s.progress.User != nil && s.progress.User.CurrentVacationStartedAt != nil
+}
 
 func (s *Store) usable(a *Assignment) bool {
 	if a.Hidden {
@@ -589,7 +627,10 @@ func (s *Store) usable(a *Assignment) bool {
 func (s *Store) AvailableReviews(now time.Time) []Assignment {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	pending := s.pendingSet("review")
+	if s.onVacation() {
+		return nil
+	}
+	pending := s.pendingSet(OpReview)
 	var out []Assignment
 	for _, a := range s.progress.Assignments {
 		if a.SRSStage < api.StageApprentice1 || a.SRSStage > api.StageEnlightened || a.AvailableAt == nil {
@@ -624,7 +665,10 @@ func (s *Store) AvailableReviews(now time.Time) []Assignment {
 func (s *Store) AvailableLessons() []Assignment {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	pending := s.pendingSet("start")
+	if s.onVacation() {
+		return nil
+	}
+	pending := s.pendingSet(OpStart)
 	var out []Assignment
 	for _, a := range s.progress.Assignments {
 		if a.SRSStage != api.StageLesson || a.UnlockedAt == nil || a.StartedAt != nil || pending[a.ID] || !s.usable(a) {
@@ -669,6 +713,9 @@ func (s *Store) Forecast(now time.Time, hours int) []int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]int, hours)
+	if s.onVacation() {
+		return out
+	}
 	start := HourStart(now)
 	for _, a := range s.progress.Assignments {
 		if a.SRSStage < 1 || a.SRSStage > 8 || a.AvailableAt == nil || !s.usable(a) {
@@ -697,6 +744,9 @@ func (s *Store) DailyForecast(now time.Time, days int) []int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]int, days)
+	if s.onVacation() {
+		return out
+	}
 	y, m, d := now.Date()
 	// Count calendar days in UTC, where every day has 24 hours.
 	start := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
@@ -717,6 +767,9 @@ func (s *Store) DailyForecast(now time.Time, days int) []int {
 func (s *Store) NextReviewAt(now time.Time) *time.Time {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.onVacation() {
+		return nil
+	}
 	var best *time.Time
 	for _, a := range s.progress.Assignments {
 		if a.SRSStage < 1 || a.SRSStage > 8 || a.AvailableAt == nil || !a.AvailableAt.After(now) || !s.usable(a) {
@@ -1041,7 +1094,8 @@ func matchScore(sub *Subject, q string, kanas []string) int {
 	}
 	readings := sub.Readings
 	if sub.Object == api.ObjectKanaVocabulary && sub.Characters != nil {
-		readings = append(readings, api.Reading{Reading: *sub.Characters})
+		// Clipped: subjects are shared, and this must not write to one.
+		readings = append(readings[:len(readings):len(readings)], api.Reading{Reading: *sub.Characters})
 	}
 	for _, r := range readings {
 		rd := kana.KatakanaToHiragana(r.Reading)

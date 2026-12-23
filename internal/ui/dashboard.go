@@ -104,12 +104,12 @@ func (d *dashboardScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 					return d, push(s)
 				}
 			}
-			return d, toast("No reviews available right now", toastInfo)
+			return d, noneDue(d.env, "reviews")
 		case key.Matches(k, dashKeys.Lessons):
 			if s := newLessonSession(d.env); s != nil {
 				return d, push(s)
 			}
-			return d, toast("No lessons available right now", toastInfo)
+			return d, noneDue(d.env, "lessons")
 		case key.Matches(k, dashKeys.Practice):
 			return d, startPractice(d.env, practiceMistakes)
 		}
@@ -348,7 +348,7 @@ func (d *dashboardScreen) View() string {
 		content += "\n\n" + extra
 	}
 	if u.CurrentVacationStartedAt != nil {
-		content = sWarn.Render("Vacation mode is on — reviews are paused on WaniKani.") + "\n\n" + content
+		content = sWarn.Render("Vacation mode is on — WaniKani offers no lessons or reviews.") + "\n\n" + content
 	}
 	lines := strings.Split(lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(content), "\n")
 	maxScroll := max(0, len(lines)-d.h)

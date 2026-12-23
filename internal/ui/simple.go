@@ -351,14 +351,14 @@ func startReviews(env *Env) tea.Cmd {
 	if nr := env.Store.NextReviewAt(time.Now()); nr != nil {
 		return toast("No reviews available; next "+relTime(*nr, time.Now()), toastInfo)
 	}
-	return toast("No reviews available", toastInfo)
+	return noneDue(env, "reviews")
 }
 
 func startLessons(env *Env) tea.Cmd {
 	if s := newLessonSession(env); s != nil {
 		return push(s)
 	}
-	return toast("No lessons available", toastInfo)
+	return noneDue(env, "lessons")
 }
 
 // ── Command line ─────────────────────────────────────────────────────────

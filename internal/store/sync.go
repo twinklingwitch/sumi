@@ -20,6 +20,7 @@ type Progress struct {
 type SyncReport struct {
 	Subjects, Assignments, Statistics, Materials, Levels int
 	FlushReport
+	Removed  int // cached records WaniKani no longer has
 	Full     bool
 	Duration time.Duration
 }
@@ -33,11 +34,9 @@ type FlushReport struct {
 	Reasons []string
 }
 
-// Collections synced besides subjects, in order.
-var collections = []string{"assignments", "review_statistics", "study_materials", "level_progressions"}
-
 // Sync flushes queued writes and pulls everything changed since the last
-// sync. When full is true, all cursors are discarded first.
+// sync. When full is true everything is downloaded again, and records that
+// WaniKani no longer has are removed.
 func (s *Store) Sync(ctx context.Context, c *api.Client, full bool, report func(Progress)) (SyncReport, error) {
 	if report == nil {
 		report = func(Progress) {}
@@ -58,11 +57,11 @@ func (s *Store) Sync(ctx context.Context, c *api.Client, full bool, report func(
 	discarded := s.SetUser(user.Data)
 	gen = s.Generation()
 
-	report(Progress{Stage: "Delivering queued answers"})
+	report(Progress{Stage: "Delivering queued changes"})
 	rep.FlushReport, err = s.FlushPending(ctx, c)
 	if discarded > 0 {
 		rep.Dropped += discarded
-		rep.Reasons = append(rep.Reasons, fmt.Sprintf("%d answers queued by another account discarded", discarded))
+		rep.Reasons = append(rep.Reasons, fmt.Sprintf("%d changes queued by another account discarded", discarded))
 	}
 	if err != nil {
 		return rep, err
@@ -80,57 +79,22 @@ func (s *Store) Sync(ctx context.Context, c *api.Client, full bool, report func(
 	rep.Full = s.subjects.Cursor == nil
 	s.mu.RUnlock()
 
-	// Subjects.
-	s.mu.RLock()
-	cursor := s.subjects.Cursor
-	s.mu.RUnlock()
-	newest := cursor
-	got := 0
-	_, err = api.ListAll(ctx, c, "subjects", api.Query{UpdatedAfter: cursor}, func(page []api.Resource[api.Subject], total int) error {
-		if err := s.update(gen, func() {
-			for _, r := range page {
-				s.subjects.Subjects[r.ID] = &Subject{ID: r.ID, Object: r.Object, UpdatedAt: r.DataUpdatedAt, Subject: r.Data}
-				s.subjectsRev++
-				if newest == nil || r.DataUpdatedAt.After(*newest) {
-					t := r.DataUpdatedAt
-					newest = &t
-				}
-			}
-		}); err != nil {
-			return err
+	for _, col := range []struct {
+		name string
+		n    *int
+	}{
+		{"subjects", &rep.Subjects},
+		{"assignments", &rep.Assignments},
+		{"review_statistics", &rep.Statistics},
+		{"study_materials", &rep.Materials},
+		{"level_progressions", &rep.Levels},
+	} {
+		p := puller{ctx: ctx, s: s, c: c, gen: gen, name: col.name, report: report}
+		if err := p.run(); err != nil {
+			return rep, fmt.Errorf("%s: %w", col.name, err)
 		}
-		got += len(page)
-		report(Progress{Stage: "Subjects", Done: got, Total: total})
-		return nil
-	})
-	if err != nil {
-		return rep, fmt.Errorf("subjects: %w", err)
-	}
-	rep.Subjects = got
-	if err := s.update(gen, func() {
-		if newest != nil && (s.subjects.Cursor == nil || !newest.Equal(*s.subjects.Cursor)) {
-			s.subjectsRev++
-		}
-		s.subjects.Cursor = newest
-	}); err != nil {
-		return rep, err
-	}
-
-	for _, name := range collections {
-		n, err := s.syncCollection(ctx, c, gen, name, report)
-		if err != nil {
-			return rep, fmt.Errorf("%s: %w", name, err)
-		}
-		switch name {
-		case "assignments":
-			rep.Assignments = n
-		case "review_statistics":
-			rep.Statistics = n
-		case "study_materials":
-			rep.Materials = n
-		case "level_progressions":
-			rep.Levels = n
-		}
+		*col.n = p.got
+		rep.Removed += p.removed
 	}
 
 	if err := s.update(gen, func() { s.progress.LastSync = time.Now() }); err != nil {
@@ -144,96 +108,116 @@ func (s *Store) Sync(ctx context.Context, c *api.Client, full bool, report func(
 	return rep, nil
 }
 
-func (s *Store) syncCollection(ctx context.Context, c *api.Client, gen int, name string, report func(Progress)) (int, error) {
-	s.mu.RLock()
-	var cursor *time.Time
-	if t, ok := s.progress.Cursors[name]; ok {
-		cursor = &t
-	}
-	s.mu.RUnlock()
-	newest := cursor
-	track := func(t time.Time) {
-		if newest == nil || t.After(*newest) {
-			tt := t
-			newest = &tt
-		}
-	}
-	stage := map[string]string{
-		"assignments":        "Assignments",
-		"review_statistics":  "Review statistics",
-		"study_materials":    "Study materials",
-		"level_progressions": "Level history",
-	}[name]
-	got := 0
-	q := api.Query{UpdatedAfter: cursor}
-	var err error
-	switch name {
+// puller downloads one collection into the store.
+type puller struct {
+	ctx    context.Context
+	s      *Store
+	c      *api.Client
+	gen    int
+	name   string
+	report func(Progress)
+
+	got, removed int
+}
+
+func (p *puller) run() error {
+	s := p.s
+	switch p.name {
+	case "subjects":
+		s.mu.RLock()
+		cursor := s.subjects.Cursor
+		s.mu.RUnlock()
+		return pull(p, "Subjects", cursor, func() map[int]*Subject { return s.subjects.Subjects },
+			func(r api.Resource[api.Subject]) {
+				s.subjects.Subjects[r.ID] = &Subject{ID: r.ID, Object: r.Object, UpdatedAt: r.DataUpdatedAt, Subject: r.Data}
+				s.subjectsRev++
+			},
+			func(newest time.Time) {
+				if s.subjects.Cursor == nil || !newest.Equal(*s.subjects.Cursor) || p.removed > 0 {
+					s.subjectsRev++
+				}
+				s.subjects.Cursor = &newest
+			})
 	case "assignments":
-		_, err = api.ListAll(ctx, c, name, q, func(page []api.Resource[api.Assignment], total int) error {
-			if err := s.update(gen, func() {
-				for _, r := range page {
-					s.putAssignment(r)
-					track(r.DataUpdatedAt)
-				}
-			}); err != nil {
-				return err
-			}
-			got += len(page)
-			report(Progress{Stage: stage, Done: got, Total: total})
-			return nil
-		})
+		return pull(p, "Assignments", s.cursor(p.name), func() map[int]*Assignment { return s.progress.Assignments }, s.putAssignment, s.setCursor(p.name))
 	case "review_statistics":
-		_, err = api.ListAll(ctx, c, name, q, func(page []api.Resource[api.ReviewStatistic], total int) error {
-			if err := s.update(gen, func() {
-				for _, r := range page {
-					s.putReviewStatistic(r)
-					track(r.DataUpdatedAt)
-				}
-			}); err != nil {
-				return err
-			}
-			got += len(page)
-			report(Progress{Stage: stage, Done: got, Total: total})
-			return nil
-		})
+		return pull(p, "Review statistics", s.cursor(p.name), func() map[int]*ReviewStatistic { return s.progress.ReviewStatistics }, s.putReviewStatistic, s.setCursor(p.name))
 	case "study_materials":
-		_, err = api.ListAll(ctx, c, name, q, func(page []api.Resource[api.StudyMaterial], total int) error {
-			if err := s.update(gen, func() {
-				for _, r := range page {
-					s.putStudyMaterial(r)
-					track(r.DataUpdatedAt)
-				}
-			}); err != nil {
-				return err
-			}
-			got += len(page)
-			report(Progress{Stage: stage, Done: got, Total: total})
-			return nil
-		})
+		return pull(p, "Study materials", s.cursor(p.name), func() map[int]*StudyMaterial { return s.progress.StudyMaterials }, s.putStudyMaterial, s.setCursor(p.name))
 	case "level_progressions":
-		_, err = api.ListAll(ctx, c, name, q, func(page []api.Resource[api.LevelProgression], total int) error {
-			if err := s.update(gen, func() {
-				for _, r := range page {
-					s.progress.LevelProgressions[r.ID] = &LevelProgression{ID: r.ID, UpdatedAt: r.DataUpdatedAt, LevelProgression: r.Data}
-					track(r.DataUpdatedAt)
-				}
-			}); err != nil {
-				return err
+		return pull(p, "Level history", s.cursor(p.name), func() map[int]*LevelProgression { return s.progress.LevelProgressions },
+			func(r api.Resource[api.LevelProgression]) {
+				s.progress.LevelProgressions[r.ID] = &LevelProgression{ID: r.ID, UpdatedAt: r.DataUpdatedAt, LevelProgression: r.Data}
+			}, s.setCursor(p.name))
+	}
+	return errors.New("unknown collection")
+}
+
+func (s *Store) cursor(name string) *time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if t, ok := s.progress.Cursors[name]; ok {
+		return &t
+	}
+	return nil
+}
+
+func (s *Store) setCursor(name string) func(time.Time) {
+	return func(t time.Time) { s.progress.Cursors[name] = t }
+}
+
+// pull fetches what changed since cursor, or everything if it is nil, and
+// hands each record to put. After a complete download, cached records that
+// weren't in it are removed. All the callbacks run with the store locked.
+func pull[T, C any](p *puller, stage string, cursor *time.Time, cached func() map[int]*C, put func(api.Resource[T]), setCursor func(time.Time)) error {
+	newest := cursor
+	// Only records from before the download can be stale; one created while
+	// it runs, by a review say, may rightly be missing from it.
+	stale := map[int]bool{}
+	if cursor == nil {
+		if err := p.s.update(p.gen, func() {
+			for id := range cached() {
+				stale[id] = true
 			}
-			got += len(page)
-			report(Progress{Stage: stage, Done: got, Total: total})
-			return nil
-		})
-	}
-	if err != nil {
-		return got, err
-	}
-	if newest != nil {
-		if err := s.update(gen, func() { s.progress.Cursors[name] = *newest }); err != nil {
-			return got, err
+		}); err != nil {
+			return err
 		}
 	}
-	return got, nil
+	expect := 0
+	_, err := api.ListAll(p.ctx, p.c, p.name, api.Query{UpdatedAfter: cursor}, func(page []api.Resource[T], total int) error {
+		if err := p.s.update(p.gen, func() {
+			for _, r := range page {
+				put(r)
+				delete(stale, r.ID)
+				if newest == nil || r.DataUpdatedAt.After(*newest) {
+					t := r.DataUpdatedAt
+					newest = &t
+				}
+			}
+		}); err != nil {
+			return err
+		}
+		p.got += len(page)
+		expect = max(expect, total)
+		p.report(Progress{Stage: stage, Done: p.got, Total: total})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return p.s.update(p.gen, func() {
+		// Don't trust a short or empty answer to be complete.
+		if len(stale) > 0 && p.got > 0 && p.got >= expect {
+			for id := range stale {
+				delete(cached(), id)
+			}
+			p.removed = len(stale)
+			p.s.reindex()
+		}
+		if newest != nil {
+			setCursor(*newest)
+		}
+	})
 }
 
 // permanent reports whether err will never succeed on retry.
@@ -253,14 +237,20 @@ const maxForbidden = 3
 //
 // Writes the server rejects for good (an assignment that is no longer
 // reviewable, say) are dropped. Writes the token isn't permitted to make stay
-// queued, since the user can grant the permission. The first transient
-// failure ends the flush without an error; the rest stay queued.
+// queued, since the user can grant the permission. So do lessons and reviews
+// during vacation mode, when WaniKani takes none. The first transient failure
+// ends the flush without an error; the rest stay queued.
 func (s *Store) FlushPending(ctx context.Context, c *api.Client) (rep FlushReport, err error) {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	s.mu.RLock()
 	gen := s.gen
-	ops := append([]PendingOp(nil), s.progress.Pending...)
+	var ops []PendingOp
+	for _, op := range s.progress.Pending {
+		if op.Kind == OpMaterial || !s.onVacation() {
+			ops = append(ops, op)
+		}
+	}
 	s.mu.RUnlock()
 	if len(ops) == 0 {
 		return rep, nil
@@ -276,8 +266,9 @@ func (s *Store) FlushPending(ctx context.Context, c *api.Client) (rep FlushRepor
 		op.Attempts++
 		op.LastError = cause.Error()
 		return s.update(gen, func() {
-			s.takePending(op)
-			s.progress.Pending = append(s.progress.Pending, op)
+			if s.takePending(op) {
+				s.progress.Pending = append(s.progress.Pending, op)
+			}
 		})
 	}
 	note := func(what string, op PendingOp, cause error) {
@@ -328,7 +319,7 @@ func (s *Store) FlushPending(ctx context.Context, c *api.Client) (rep FlushRepor
 func deliver(ctx context.Context, c *api.Client, op PendingOp) (apply func(*Store), err error) {
 	at := op.CreatedAt
 	switch op.Kind {
-	case "review":
+	case OpReview:
 		res, err := c.CreateReview(ctx, api.ReviewInput{
 			AssignmentID:            op.AssignmentID,
 			IncorrectMeaningAnswers: op.IncorrectMeaning,
@@ -336,9 +327,16 @@ func deliver(ctx context.Context, c *api.Client, op PendingOp) (apply func(*Stor
 			CreatedAt:               &at,
 		})
 		return func(s *Store) { s.applyReviewResult(res) }, err
-	case "start":
+	case OpStart:
 		res, err := c.StartAssignment(ctx, op.AssignmentID, &at)
 		return func(s *Store) { s.putAssignment(*res) }, err
+	case OpMaterial:
+		res, err := deliverMaterial(ctx, c, op)
+		return func(s *Store) {
+			if res != nil {
+				s.putStudyMaterial(*res)
+			}
+		}, err
 	default:
 		return nil, &api.Error{Status: 400, Message: "unknown queued write " + op.Kind}
 	}

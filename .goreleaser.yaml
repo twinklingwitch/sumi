@@ -8,14 +8,14 @@ builds:
     goarch: [amd64, arm64]
     flags: [-trimpath]
     ldflags:
-      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
+      - -s -w -X main.version=v{{.Version}} -X main.commit={{.ShortCommit}}
 
 archives:
   - formats: [tar.gz]
     format_overrides:
       - goos: windows
         formats: [zip]
-    files: [README.md, CHANGELOG.md]
+    files: [LICENSE, README.md, CHANGELOG.md]
 
 checksum:
   name_template: checksums.txt

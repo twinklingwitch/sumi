@@ -112,7 +112,7 @@ func (q *queueScreen) actions() []queueAction {
 				if s := newLessonSession(env); s != nil {
 					return push(s)
 				}
-				return toast("No lessons available right now", toastInfo)
+				return noneDue(env, "lessons")
 			}},
 			{"Practice recent lessons", "Self-study items learned in the last 3 days", len(practiceSubjects(env, practiceRecent)), func() tea.Cmd { return startPractice(env, practiceRecent) }},
 		}
@@ -123,7 +123,7 @@ func (q *queueScreen) actions() []queueAction {
 			if s := newReviewSession(env); s != nil {
 				return push(s)
 			}
-			return toast("No reviews available right now", toastInfo)
+			return noneDue(env, "reviews")
 		}},
 		{"Practice recent mistakes", "Items you missed in the last 72 hours", len(practiceSubjects(env, practiceMistakes)), func() tea.Cmd { return startPractice(env, practiceMistakes) }},
 		{"Practice leeches", "Items with a history of wrong answers", len(practiceSubjects(env, practiceLeeches)), func() tea.Cmd { return startPractice(env, practiceLeeches) }},
@@ -174,7 +174,9 @@ func (q *queueScreen) View() string {
 	}
 	headline := bigNumber(len(subs), color)
 	sub := sTitle.Render(plural(len(subs), noun) + " available")
-	if len(subs) == 0 {
+	if env.Store.OnVacation() {
+		sub += "\n" + sWarn.Render("Vacation mode is on.")
+	} else if len(subs) == 0 {
 		if nr := env.Store.NextReviewAt(now); q.kind == queueReviews && nr != nil {
 			sub += "\n" + sMuted.Render("Next reviews "+relTime(*nr, now)+" · "+nr.Local().Format("Mon 15:04"))
 		} else {
@@ -281,4 +283,12 @@ func onOff(b bool) string {
 		return "on"
 	}
 	return "off"
+}
+
+// noneDue explains why there is no session to start.
+func noneDue(env *Env, what string) tea.Cmd {
+	if env.Store.OnVacation() {
+		return toast("Vacation mode is on. Turn it off on wanikani.com, then sync.", toastInfo)
+	}
+	return toast("No "+what+" available right now", toastInfo)
 }

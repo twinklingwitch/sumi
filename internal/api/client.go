@@ -295,6 +295,21 @@ func (c *Client) StartAssignment(ctx context.Context, assignmentID int, startedA
 	return &r, nil
 }
 
+// StudyMaterialFor fetches the notes and synonyms for a subject, or nil if
+// the user has none.
+func (c *Client) StudyMaterialFor(ctx context.Context, subjectID int) (*Resource[StudyMaterial], error) {
+	var col Collection[StudyMaterial]
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("study_materials?subject_ids=%d", subjectID), nil, &col); err != nil {
+		return nil, err
+	}
+	for i := range col.Data {
+		if col.Data[i].Data.SubjectID == subjectID {
+			return &col.Data[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // CreateStudyMaterial creates notes/synonyms for a subject.
 func (c *Client) CreateStudyMaterial(ctx context.Context, in StudyMaterialInput) (*Resource[StudyMaterial], error) {
 	var r Resource[StudyMaterial]

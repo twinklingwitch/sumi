@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -329,7 +330,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && path == "review_statistics":
 		list(s, w, r, values(s.stats))
 	case r.Method == http.MethodGet && path == "study_materials":
-		list(s, w, r, values(s.materials))
+		all := values(s.materials)
+		if want := r.URL.Query().Get("subject_ids"); want != "" {
+			ids := strings.Split(want, ",")
+			all = slices.DeleteFunc(all, func(m api.Resource[api.StudyMaterial]) bool {
+				return !slices.Contains(ids, strconv.Itoa(m.Data.SubjectID))
+			})
+		}
+		list(s, w, r, all)
 	case r.Method == http.MethodGet && path == "level_progressions":
 		list(s, w, r, s.levels)
 	case r.Method == http.MethodPost && path == "reviews":

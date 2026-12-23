@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/charmbracelet/bubbles/spinner"
 
 	"github.com/twinklingwitch/sumi/internal/session"
@@ -206,5 +208,58 @@ func TestSyncKeepsTheSearchSelection(t *testing.T) {
 	h.send(dataChangedMsg{})
 	if s.cursor != 3 || s.results[s.cursor].Subject.ID != id {
 		t.Fatalf("selection moved to %d", s.cursor)
+	}
+}
+
+func TestOfflineSynonymIsKept(t *testing.T) {
+	h, done := newHarness(t, 120, 40)
+	done() // server gone
+	h.app.env.Client.MaxRetries = 0
+	h.send(openSubjectMsg{id: 104})
+	h.key("a", "h", "i", "enter")
+	st := h.app.env.Store
+	if !h.waitFor(func() bool { return strings.Contains(h.view(), "will sync later") }, 5*time.Second) {
+		t.Error("the user isn't told that the synonym waits for a connection")
+	}
+	if syn := st.Synonyms(104); len(syn) != 1 || syn[0] != "hi" || len(st.Pending()) != 1 {
+		t.Fatalf("synonyms = %v, pending = %v", syn, st.Pending())
+	}
+}
+
+func TestVacationOffersNothing(t *testing.T) {
+	h, done := newHarness(t, 120, 40)
+	defer done()
+	u := *h.app.env.Store.User()
+	now := time.Now()
+	u.CurrentVacationStartedAt = &now
+	h.app.env.Store.SetUser(u)
+	h.key("R")
+	if _, ok := h.app.top().(*quizScreen); ok {
+		t.Fatal("reviews started during vacation mode")
+	}
+	if !strings.Contains(h.view(), "Vacation mode is on") {
+		t.Fatal("no explanation shown")
+	}
+}
+
+// Over a slow connection several keys can arrive at once.
+func TestKeysArrivingTogether(t *testing.T) {
+	h, done := newHarness(t, 120, 40)
+	defer done()
+	h.key(":stat", "enter")
+	if _, ok := h.app.top().(*statsScreen); !ok {
+		t.Fatalf("top = %T, want statistics", h.app.top())
+	}
+	h.key("v")
+	l := h.app.top().(*levelsScreen)
+	h.key("j", "j")
+	want := l.cursor
+	h.key("k", "k")
+	if h.key("jj"); want == 0 || l.cursor != want {
+		t.Fatalf("cursor = %d, want %d", l.cursor, want)
+	}
+	h.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("RR"), Paste: true})
+	if _, ok := h.app.top().(*levelsScreen); !ok {
+		t.Fatal("pasted text was taken for key presses")
 	}
 }

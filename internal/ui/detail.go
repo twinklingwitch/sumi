@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -25,8 +24,6 @@ const (
 	editReadingNote
 	editRemoveSynonym
 )
-
-type noteSavedMsg struct{ err error }
 
 type detailScreen struct {
 	env     *Env
@@ -123,54 +120,10 @@ func (d *detailScreen) beginEdit(m editMode, value, placeholder string) tea.Cmd 
 	return d.input.Focus()
 }
 
-func (d *detailScreen) saveNote(meaning bool, text string) tea.Cmd {
-	env, client, id := d.env, d.env.Client, d.id
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		in := api.StudyMaterialInput{}
-		t := text
-		if meaning {
-			in.MeaningNote = &t
-		} else {
-			in.ReadingNote = &t
-		}
-		var res *api.Resource[api.StudyMaterial]
-		var err error
-		if m := env.Store.StudyMaterial(id); m != nil {
-			in.MeaningSynonyms = m.MeaningSynonyms
-			if in.MeaningSynonyms == nil {
-				in.MeaningSynonyms = []string{}
-			}
-			res, err = client.UpdateStudyMaterial(ctx, m.ID, in)
-		} else {
-			in.SubjectID = id
-			in.MeaningSynonyms = []string{}
-			res, err = client.CreateStudyMaterial(ctx, in)
-		}
-		if err == nil {
-			env.Store.PutStudyMaterial(*res)
-			_ = env.Store.SaveProgress()
-		}
-		return noteSavedMsg{err}
-	}
-}
-
 func (d *detailScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 	switch msg := msg.(type) {
-	case synonymSavedMsg:
-		if msg.err != nil {
-			return d, toast("Couldn't update synonyms: "+shortErr(msg.err), toastError)
-		}
-		if msg.synonym == "" {
-			return d, toast("Synonym removed", toastSuccess)
-		}
-		return d, toast(fmt.Sprintf("Added “%s” as a synonym", msg.synonym), toastSuccess)
-	case noteSavedMsg:
-		if msg.err != nil {
-			return d, toast("Couldn't save note: "+shortErr(msg.err), toastError)
-		}
-		return d, toast("Note saved", toastSuccess)
+	case materialSavedMsg:
+		return d, msg.toast()
 	case audioDoneMsg:
 		if msg.err != nil {
 			return d, toast(msg.err.Error(), toastWarn)
@@ -250,8 +203,7 @@ func (d *detailScreen) updateEdit(msg tea.KeyMsg) (Screen, tea.Cmd) {
 		if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
 			i := int(k[0] - '1')
 			if i < len(syns) {
-				rest := append(append([]string{}, syns[:i]...), syns[i+1:]...)
-				return d, saveSynonyms(d.env, d.id, rest, "")
+				return d, saveMaterial(d.env, store.PendingOp{SubjectID: d.id, RemoveSynonyms: []string{syns[i]}}, fmt.Sprintf("removed “%s”", syns[i]))
 			}
 		}
 		return d, nil
@@ -271,11 +223,11 @@ func (d *detailScreen) updateEdit(msg tea.KeyMsg) (Screen, tea.Cmd) {
 			if v == "" {
 				return d, nil
 			}
-			return d, saveSynonyms(d.env, d.id, append(d.env.Store.Synonyms(d.id), v), v)
+			return d, addSynonym(d.env, d.id, v)
 		case editMeaningNote:
-			return d, d.saveNote(true, v)
+			return d, saveMaterial(d.env, store.PendingOp{SubjectID: d.id, MeaningNote: &v}, "note saved")
 		case editReadingNote:
-			return d, d.saveNote(false, v)
+			return d, saveMaterial(d.env, store.PendingOp{SubjectID: d.id, ReadingNote: &v}, "note saved")
 		}
 		return d, nil
 	}
@@ -427,7 +379,11 @@ func (d *detailScreen) progressSection(s *store.Subject, a *store.Assignment, w 
 	case a.SRSStage == 9:
 		next = sMuted.Render("burned — never reviewed again")
 	case a.AvailableAt != nil:
-		next = sText.Render(relTime(*a.AvailableAt, now)) + sMuted.Render("  ("+a.AvailableAt.Local().Format("Mon 2 Jan 15:04")+")")
+		when := relTime(*a.AvailableAt, now)
+		if !a.AvailableAt.After(now) {
+			when = "due " + when
+		}
+		next = sText.Render(when) + sMuted.Render("  ("+a.AvailableAt.Local().Format("Mon 2 Jan 15:04")+")")
 	}
 	left := []string{
 		kv("Stage", stage, 14),

@@ -60,6 +60,7 @@ type App struct {
 	// abandoned by signing out.
 	syncID      int
 	syncManual  bool // asked for by the user, so failures are always shown
+	blocked     int  // queued changes the token may not send, as last reported
 	lastSyncTry time.Time
 	spin        spinner.Model
 
@@ -246,7 +247,7 @@ func (a *App) startSync(full bool) tea.Cmd {
 			a.env.Log.Printf("sync ok: %+v", rep)
 		}
 		for _, r := range rep.Reasons {
-			a.env.Log.Print("queued answer ", r)
+			a.env.Log.Print("queued change ", r)
 		}
 		ch <- syncDoneMsg{id: id, rep: rep, err: err}
 		close(ch)
@@ -393,7 +394,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Repeating the same warning every few minutes while offline is
 		// noise; the header already says so.
-		announce := a.syncManual || a.syncErr == nil
+		manual := a.syncManual
+		announce := manual || a.syncErr == nil
 		a.syncing, a.syncManual = false, false
 		a.syncErr = msg.err
 		cmds := []tea.Cmd{a.broadcast(msg), a.broadcast(dataChangedMsg{})}
@@ -404,14 +406,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.err != nil:
 			cmds = append(cmds, toast("Sync failed — working offline. "+shortErr(msg.err), toastWarn))
 		case msg.rep.Flushed > 0:
-			cmds = append(cmds, toast(fmt.Sprintf("Delivered %s queued while offline", plural(msg.rep.Flushed, "answer")), toastSuccess))
+			cmds = append(cmds, toast(fmt.Sprintf("Delivered %s queued while offline", plural(msg.rep.Flushed, "change")), toastSuccess))
 		}
 		if msg.rep.Dropped > 0 {
-			cmds = append(cmds, toast(fmt.Sprintf("WaniKani declined %s queued earlier (already reviewed, or no longer due); see the log", plural(msg.rep.Dropped, "answer")), toastWarn))
+			cmds = append(cmds, toast(fmt.Sprintf("WaniKani declined %s queued earlier (already reviewed, or no longer due); see the log", plural(msg.rep.Dropped, "change")), toastWarn))
 		}
-		if msg.rep.Blocked > 0 {
-			cmds = append(cmds, toast(fmt.Sprintf("%s can't be sent: this API token has no write permission", plural(msg.rep.Blocked, "queued answer")), toastWarn))
+		// Say this once, not on every automatic sync.
+		if n := msg.rep.Blocked; n > 0 && (manual || n != a.blocked) {
+			cmds = append(cmds, toast(fmt.Sprintf("%s can't be sent: this API token lacks a permission; see the log", plural(n, "queued change")), toastWarn))
 		}
+		a.blocked = msg.rep.Blocked
 		if _, ok := a.top().(*setupScreen); ok && msg.err == nil {
 			cmds = append(cmds, a.setRoot(newDashboard(a.env)))
 		}
@@ -501,10 +505,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.quit()
 
 	case tea.KeyMsg:
-		if plain {
-			return a.simpleKey(msg)
-		}
-		return a.handleKey(msg)
+		return a, a.keys(msg)
 	}
 
 	ns, cmd := a.top().Update(msg)
@@ -554,6 +555,43 @@ func shortErr(err error) string {
 		s = s[i+2:]
 	}
 	return truncate(s, 80)
+}
+
+// keys handles a key press. Keys that arrive together, as over a slow SSH
+// connection, come as one message. A text field takes that as it is, but
+// anything else needs them one by one.
+func (a *App) keys(msg tea.KeyMsg) tea.Cmd {
+	for !msg.Paste && len(msg.Runes) > 1 && !a.takesText() {
+		first := msg
+		first.Runes = msg.Runes[:1]
+		cmd := a.key(first)
+		if cmd != nil && !a.takesText() {
+			// The key opened something; the rest might mean anything there.
+			return cmd
+		}
+		msg.Runes = msg.Runes[1:]
+		if cmd != nil {
+			return tea.Batch(cmd, a.key(msg))
+		}
+	}
+	return a.key(msg)
+}
+
+func (a *App) key(msg tea.KeyMsg) (cmd tea.Cmd) {
+	if plain {
+		_, cmd = a.simpleKey(msg)
+	} else {
+		_, cmd = a.handleKey(msg)
+	}
+	return cmd
+}
+
+// takesText reports whether typing goes into a text field.
+func (a *App) takesText() bool {
+	if a.palette != nil || a.cmdline != nil {
+		return true
+	}
+	return a.confirm == nil && !a.help && a.top().Capturing()
 }
 
 func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -780,6 +818,8 @@ func (a *App) sidebar(h int) string {
 		b.WriteString("  " + sMuted.Render("Reviews ") + sText.Render(relTime(*nr, now)) + "\n")
 	} else if reviews > 0 {
 		b.WriteString("  " + sText.Render(plural(reviews, "review")) + sMuted.Render(" ready") + "\n")
+	} else if a.env.Store.OnVacation() {
+		b.WriteString("  " + sWarn.Render("On vacation") + "\n")
 	} else {
 		b.WriteString("  " + sMuted.Render("Nothing scheduled") + "\n")
 	}

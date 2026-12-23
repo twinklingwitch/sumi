@@ -65,10 +65,24 @@ type submitResultMsg struct {
 // quizFinishMsg asks the quiz to end (sent when an exit is confirmed).
 type quizFinishMsg struct{}
 
-type synonymSavedMsg struct {
-	subjectID int
-	synonym   string
-	err       error
+// materialSavedMsg reports an edit to an item's notes or synonyms.
+type materialSavedMsg struct {
+	done   string // what to say when it worked
+	queued bool   // kept on this computer for now
+	err    error
+}
+
+// toast tells the user how the edit went.
+func (m materialSavedMsg) toast() tea.Cmd {
+	switch {
+	case m.queued && lacksAccess(m.err):
+		return toast("Saved on this computer only: your API token isn't allowed to edit notes and synonyms", toastWarn)
+	case m.queued:
+		return toast("Offline — "+m.done+", will sync later", toastWarn)
+	case m.err != nil:
+		return toast("WaniKani didn't accept that: "+shortErr(m.err), toastError)
+	}
+	return toast(strings.ToUpper(m.done[:1])+m.done[1:], toastSuccess)
 }
 
 type quizScreen struct {
@@ -274,11 +288,8 @@ func (q *quizScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 		return q, tea.Batch(cmds...)
 	case quizFinishMsg:
 		return q, q.finish()
-	case synonymSavedMsg:
-		if msg.err != nil {
-			return q, toast("Couldn't save synonym: "+shortErr(msg.err), toastError)
-		}
-		return q, toast(fmt.Sprintf("Added “%s” as a synonym", msg.synonym), toastSuccess)
+	case materialSavedMsg:
+		return q, msg.toast()
 	case audioDoneMsg:
 		if msg.err != nil {
 			return q, toast(msg.err.Error(), toastWarn)
@@ -316,7 +327,7 @@ func (q *quizScreen) handleKey(msg tea.KeyMsg) (Screen, tea.Cmd) {
 			if syn == "" {
 				return q, nil
 			}
-			return q, saveSynonyms(q.env, q.item.Subject.ID, append(q.env.Store.Synonyms(q.item.Subject.ID), syn), syn)
+			return q, addSynonym(q.env, q.item.Subject.ID, syn)
 		}
 		var cmd tea.Cmd
 		q.synInput, cmd = q.synInput.Update(msg)
@@ -525,9 +536,9 @@ func (q *quizScreen) queue(it *session.Item) {
 
 // pendingOp describes the write that records it.
 func (q *quizScreen) pendingOp(it *session.Item, at time.Time) store.PendingOp {
-	op := store.PendingOp{Kind: "start", AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID, CreatedAt: at}
+	op := store.PendingOp{Kind: store.OpStart, AssignmentID: it.AssignmentID, SubjectID: it.Subject.ID, CreatedAt: at}
 	if q.mode == modeReview {
-		op.Kind = "review"
+		op.Kind = store.OpReview
 		op.IncorrectMeaning, op.IncorrectReading = it.MeaningWrong, it.ReadingWrong
 	}
 	return op
@@ -562,7 +573,7 @@ func (q *quizScreen) complete(it *session.Item) tea.Cmd {
 		var stage int
 		var apply func()
 		var err error
-		if op.Kind == "review" {
+		if op.Kind == store.OpReview {
 			var res *api.ReviewResult
 			res, err = client.CreateReview(ctx, api.ReviewInput{
 				AssignmentID:            op.AssignmentID,
@@ -656,28 +667,25 @@ func (q *quizScreen) finish() tea.Cmd {
 	return func() tea.Msg { return replaceMsg{screen: sum, from: q} }
 }
 
-// saveSynonyms creates or updates the study material for a subject.
-func saveSynonyms(env *Env, subjectID int, synonyms []string, added string) tea.Cmd {
-	client := env.Client
+// saveMaterial records an edit to an item's notes or synonyms.
+func saveMaterial(env *Env, op store.PendingOp, done string) tea.Cmd {
+	client, gen := env.Client, env.Store.Generation()
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if synonyms == nil {
-			synonyms = []string{}
+		queued, err := env.Store.SaveMaterial(ctx, client, op)
+		if err != nil {
+			env.Log.Printf("saving notes or synonyms for subject %d: %v", op.SubjectID, err)
 		}
-		var res *api.Resource[api.StudyMaterial]
-		var err error
-		if m := env.Store.StudyMaterial(subjectID); m != nil {
-			res, err = client.UpdateStudyMaterial(ctx, m.ID, api.StudyMaterialInput{MeaningSynonyms: synonyms})
-		} else {
-			res, err = client.CreateStudyMaterial(ctx, api.StudyMaterialInput{SubjectID: subjectID, MeaningSynonyms: synonyms})
+		if env.Store.Generation() != gen {
+			return nil // signed out meanwhile
 		}
-		if err == nil {
-			env.Store.PutStudyMaterial(*res)
-			_ = env.Store.SaveProgress()
-		}
-		return synonymSavedMsg{subjectID: subjectID, synonym: added, err: err}
+		return materialSavedMsg{done: done, queued: queued, err: err}
 	}
+}
+
+func addSynonym(env *Env, subjectID int, syn string) tea.Cmd {
+	return saveMaterial(env, store.PendingOp{SubjectID: subjectID, AddSynonyms: []string{syn}}, fmt.Sprintf("added “%s” as a synonym", syn))
 }
 
 // ── View ─────────────────────────────────────────────────────────────────
